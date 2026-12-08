@@ -27,8 +27,9 @@ flowchart TD
 - **Chunking:** split at paragraph boundaries, about 1,100 characters with 200 overlap, tagged with page, section
   and paragraph (2,335 chunks).
 - **Retrieval:** MiniLM embeddings and BM25, merged with reciprocal rank fusion, then reranked to the best 6.
-- **Grounding:** the decision's opening pages go with every question so false premises can be corrected, and
-  citation numbers that match no source are removed.
+- **Grounding:** the decision's opening pages go with every question so false premises can be corrected, the
+  best passages from the main decision sit beside appendix detail so other proceedings are not mistaken for this
+  one, and citation numbers that match no source are removed.
 - **Resilience:** falls back to a smaller model when rate limited, and to raw passages if no model is available.
 
 ## Run locally
@@ -67,7 +68,7 @@ python app.py                                     # plain HTML chat at http://12
 ## Tests
 
 ```bash
-python -m unittest discover tests    # 16 offline tests
+python -m unittest discover tests    # 17 offline tests
 python rag.py eval                   # retrieval quality; needs the index and an API key
 ```
 

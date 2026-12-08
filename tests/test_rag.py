@@ -12,7 +12,7 @@ HIT = dict(page=3, para="7", section="s", text="found each of the Charges proven
 
 class Stub:
     def __init__(self, hits): self.hits = hits
-    def search(self, q, rewrite=None): return self.hits
+    def search(self, q, **options): return self.hits
 
 
 class TextAndConfig(unittest.TestCase):
@@ -70,6 +70,8 @@ class Answering(unittest.TestCase):
     def test_citation_markers_are_normalised(self):
         with mock.patch.object(rag, "llm", return_value="Proven【1†p.3】."):
             self.assertEqual(rag.answer("q", Stub([HIT]))[0], "Proven[1].")
+        with mock.patch.object(rag, "llm", return_value="Proven [1\u2020para 7]."):
+            self.assertEqual(rag.answer("q", Stub([HIT]))[0], "Proven [1].")
 
     def test_invented_citation_numbers_are_removed(self):
         with mock.patch.object(rag, "llm", return_value="Proven [1][36]."):
@@ -98,6 +100,17 @@ class Answering(unittest.TestCase):
                 mock.patch.object(rag, "llm", return_value="ok"):
             _, hits = rag.answer("kya hua?", stub)
         self.assertEqual([h["id"] for h in hits], [1])
+
+    def test_main_decision_passages_are_added_once(self):
+        class Two(Stub):
+            def search(self, q, max_page=None, **options):
+                return [dict(HIT, id=2, page=10)] if max_page else [dict(HIT, id=9, page=500)]
+
+        with mock.patch.object(rag, "llm", return_value="ok") as llm:
+            _, hits = rag.answer("q", Two([]))
+        self.assertEqual([h["id"] for h in hits], [9, 2])
+        self.assertIn("(main decision, p.10", llm.call_args[0][0])
+        self.assertIn("(appendix, p.500", llm.call_args[0][0])
 
     def test_llm_error_falls_back_without_leaking_details(self):
         with mock.patch.object(rag, "llm", side_effect=ValueError("Bearer SECRET")):

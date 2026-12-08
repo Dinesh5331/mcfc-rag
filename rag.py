@@ -41,9 +41,12 @@ RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 CHUNK_CHARS, OVERLAP = 1100, 200
 TOP_DENSE, TOP_SPARSE, TOP_FUSED, TOP_FINAL = 30, 30, 20, 6
 RRF_K = 60
-# Per-document setting: the decision's opening pages (what the case is and how it came out). They go
-# into every prompt so the model can test a question's premise. Change this for another document.
-PINNED_PAGES = (2, 3)
+# Per-document setting: the cover and opening pages (who is involved, what the case is, how it came out).
+# They go into every prompt so the model can test a question's premise. Change this for another document.
+PINNED_PAGES = (1, 2, 3)
+# Per-document setting: the main decision ends here and appendices follow. The best few passages from it
+# are always included, so detail from the appendices is read next to the authors' own findings.
+MAIN_BODY_LAST_PAGE, MAIN_BODY_HITS = 43, 2
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 GROQ_FALLBACK = "openai/gpt-oss-20b"
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
@@ -162,20 +165,22 @@ class Retriever:
         self.emb = SentenceTransformer(EMB_MODEL)
         self.rerank = CrossEncoder(RERANK_MODEL)
 
-    def candidates(self, q):
+    def candidates(self, q, max_page=None):
+        def allowed(ids, n):
+            return [i for i in ids if max_page is None or self.chunks[i]["page"] <= max_page][:n]
+
         qv = self.emb.encode([q], normalize_embeddings=True).astype("float32")
-        _, d_ids = self.index.search(qv, TOP_DENSE)
+        _, d_ids = self.index.search(qv, TOP_DENSE if max_page is None else len(self.chunks))
         s = self.bm25.get_scores(tokenize(q))
-        s_ids = np.argsort(-s)[:TOP_SPARSE]
         fused = {}
-        for ranking in (d_ids[0], s_ids):                      # reciprocal rank fusion
+        for ranking in (allowed(d_ids[0], TOP_DENSE), allowed(np.argsort(-s), TOP_SPARSE)):                      # reciprocal rank fusion
             for r, i in enumerate(ranking):
                 fused[int(i)] = fused.get(int(i), 0) + 1 / (RRF_K + r + 1)
         return sorted(fused, key=fused.get, reverse=True)[:TOP_FUSED]
 
-    def search(self, q, k=TOP_FINAL, rewrite=None):
+    def search(self, q, k=TOP_FINAL, rewrite=None, max_page=None):
         queries = [q] + ([rewrite] if rewrite else [])
-        cand = list(dict.fromkeys(i for x in queries for i in self.candidates(x)))
+        cand = list(dict.fromkeys(i for x in queries for i in self.candidates(x, max_page)))
         # a chunk's score is its best match against either wording
         scores = np.max([self.rerank.predict([(x, self.chunks[i]["text"]) for i in cand])
                          for x in queries], axis=0)
@@ -219,14 +224,15 @@ def _post(url, body, headers):
 
 
 def llm(prompt, system=None):
+    effort = "low" if system else "medium"      # routing is easy; answering needs care over attribution
     """Groq (OpenAI-compatible) or Gemini, picked by whichever env key is set. Returns None if neither."""
     system = system or SYSTEM
     if os.getenv("GROQ_API_KEY"):
         for model in dict.fromkeys([GROQ_MODEL, GROQ_FALLBACK]):
             try:
                 r = _post("https://api.groq.com/openai/v1/chat/completions",
-                          {"model": model, "temperature": 0.1, "max_completion_tokens": 2000,
-                           **({"reasoning_effort": "low"} if "gpt-oss" in model else {}),
+                          {"model": model, "temperature": 0.1, "max_completion_tokens": 3000,
+                           **({"reasoning_effort": effort} if "gpt-oss" in model else {}),
                            "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]},
                           {"Authorization": "Bearer " + os.environ["GROQ_API_KEY"]})
                 return r["choices"][0]["message"]["content"]
@@ -258,13 +264,23 @@ SYSTEM = ("You answer questions about the Premier League v Manchester City Indep
           "Questions may assume things that are false: check the premise against the sources first, and if "
           "they contradict it, say so and correct it instead of explaining it. The document also reports "
           "arguments by the parties and rulings by other bodies in other proceedings: attribute each finding, "
-          "fine or ban to whoever actually made it. Reply in the same language and script as the question.")
+          "fine or ban to whoever actually made it. "
+          "In a question, 'the Commission', 'this decision' and 'the case' mean the authors of this document "
+          "(who write as 'we') and their proceedings. Members, findings, dates and periods belonging to another "
+          "commission, tribunal or earlier proceeding are not theirs: if the sources do not give the answer for "
+          "these proceedings, say so. Read the question's words in the everyday sense of its subject (football), "
+          "not as legal-drafting terms. A passage that merely shares a word with the question does not answer "
+          "it. For what happens next to anyone (punishment, loss of anything), never answer yes or no unless a "
+          "passage explicitly decides it for these proceedings; otherwise say the sources do not decide it. Reply in the same language and script as the question.")
 
 
 REWRITE = ("You route questions about a formal UK disciplinary decision; the question may be in any language. "
-           "If it asks about the case as a whole (a summary, what it is about, what the accused did wrong overall), "
-           "reply with exactly OVERVIEW. Otherwise reply with one English search query in the wording such a "
-           "decision would use (for example 'guilty' becomes 'found the Charges proven'). Never answer the question.")
+           "Reply with exactly OVERVIEW only if it asks for a general account of the whole case (a summary, what "
+           "it is about, what the accused did wrong overall). A question about any particular person, body, "
+           "date, period, amount or event is not OVERVIEW. For those, reply with one English search query in the "
+           "wording such a decision would use, naming what a passage answering it would contain (for example "
+           "'guilty' becomes 'found the Charges proven'; 'when' becomes the seasons or dates concerned). "
+           "Read the question's words in their everyday football sense. Never answer the question.")
 
 
 def rewrite_query(q):
@@ -282,14 +298,21 @@ def answer(q, retriever, min_score=-8.0):
         hits = retriever.search(q, rewrite=rewrite)
     if not hits or hits[0]["score"] < min_score:
         return "I couldn't find this in the document.", hits
-    seen = {h.get("id") for h in hits}
-    hits = hits + [c for c in pinned_chunks(getattr(retriever, "chunks", [])) if c["id"] not in seen]
-    ctx = "\n\n".join(f"[{i+1}] ({cite(h)}; {h['section']})\n{h['text']}" for i, h in enumerate(hits))
+    extra = pinned_chunks(getattr(retriever, "chunks", []))
+    if rewrite != "OVERVIEW":
+        extra = retriever.search(q, k=MAIN_BODY_HITS, rewrite=rewrite, max_page=MAIN_BODY_LAST_PAGE) + extra
+    unique = {}
+    for h in hits + extra:
+        unique.setdefault(h.get("id"), h)
+    hits = list(unique.values())
+    ctx = "\n\n".join(
+        f"[{i+1}] ({'main decision' if h['page'] <= MAIN_BODY_LAST_PAGE else 'appendix'}, {cite(h)}; "
+        f"{h['section']})\n{h['text']}" for i, h in enumerate(hits))
     prompt = f"Sources:\n{ctx}\n\nQuestion: {q}"
     try:
         text = llm(prompt)
         if text:
-            text = re.sub(r"【(\d+)[^】]*】", r"[\1]", text)
+            text = re.sub(r"【(\d+)[^】]*】|\[(\d+)†[^\]]*\]", lambda m: f"[{m[1] or m[2]}]", text)
             # drop citation numbers that point at no source
             return re.sub(r"\[(\d+)\]", lambda m: m[0] if 0 < int(m[1]) <= len(hits) else "", text), hits
         note = "No LLM key found - set GROQ_API_KEY in .env, or in the app secrets on Streamlit Cloud."
