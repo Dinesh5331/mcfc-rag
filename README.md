@@ -41,6 +41,12 @@ no text) skip the slow step. After changing the chunking, run `python rag.py ing
 
 Anyone who can open the app uses your Groq quota. Each browser session is limited to 20 questions.
 
+## Keeping the app awake
+
+`.github/workflows/keep-awake.yml` opens the app every 6 hours and clicks the wake button if needed.
+GitHub may run it late, and disables scheduled workflows after 60 days without repository activity
+(re-enable it in the Actions tab). If you fork this, change `URL` in `.github/scripts/keep_awake.py`.
+
 ## Command line
 
     python rag.py ingest

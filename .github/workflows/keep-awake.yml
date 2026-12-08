@@ -1,0 +1,26 @@
+name: Keep Streamlit app awake
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"      # every 6 hours; Streamlit sleeps apps after 12 without traffic
+  workflow_dispatch:            # "Run workflow" button in the Actions tab
+  push:
+    paths:
+      - ".github/workflows/keep-awake.yml"
+      - ".github/scripts/keep_awake.py"
+
+permissions:
+  contents: read
+
+jobs:
+  visit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install playwright
+      - run: playwright install --with-deps chromium
+      - run: python .github/scripts/keep_awake.py
