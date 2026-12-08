@@ -10,7 +10,7 @@ A RAG chat app over the 958-page Independent Commission decision in Premier Leag
 ## How it works
 
 ```mermaid
-flowchart LR
+flowchart TD
     Q[Question] --> R{Whole case?}
     R -- yes --> O[Overview passages]
     R -- no --> W[Rewrite query]
