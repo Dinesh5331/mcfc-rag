@@ -34,6 +34,20 @@ class TextAndConfig(unittest.TestCase):
             self.assertEqual((os.environ["DEMO_KEY"], os.environ["KEEP"]), ("abc", "real"))
 
 
+class Download(unittest.TestCase):
+    def test_pdf_is_fetched_once_and_validated(self):
+        with tempfile.TemporaryDirectory() as d:
+            good, bad = Path(d) / "good", Path(d) / "bad"
+            good.write_bytes(b"%PDF-1.7 demo"); bad.write_bytes(b"<html>error</html>")
+            with mock.patch.object(rag, "PDF", Path(d) / "data" / "decision.pdf"):
+                with self.assertRaises(ValueError):
+                    rag.ensure_pdf(bad.as_uri())
+                self.assertFalse(rag.PDF.exists())
+                rag.ensure_pdf(good.as_uri())
+                rag.ensure_pdf(bad.as_uri())              # already present: no download
+                self.assertEqual(rag.PDF.read_bytes(), b"%PDF-1.7 demo")
+
+
 class Answering(unittest.TestCase):
     def setUp(self):
         p = mock.patch.object(rag, "rewrite_query", return_value=None)

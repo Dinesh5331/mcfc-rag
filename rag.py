@@ -29,6 +29,10 @@ def load_env(path=ROOT / ".env"):
 load_env()
 PDF = ROOT / "data" / "decision.pdf"
 INDEX_DIR = ROOT / "index"
+# the Premier League's own published copy; used only when data/decision.pdf is missing
+PDF_URL = ("https://resources.premierleague.pulselive.com/premierleague/document/2026/12/06/"
+           "9f3a0227-73b1-4456-8bba-c0b28e09bbfb/"
+           "Full-decision-of-independent-Commission-regarding-MCFC-with-appendices-dated-18.09.26-Redacted.pdf")
 EMB_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 CHUNK_CHARS, OVERLAP = 1100, 200
@@ -39,6 +43,21 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
 
 
 # ---------- ingestion ----------
+def ensure_pdf(url=None):
+    if PDF.exists():
+        return
+    import urllib.request
+    req = urllib.request.Request(url or os.getenv("PDF_URL", PDF_URL), headers={"User-Agent": "mcfc-rag/1.0"})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        data = r.read()
+    if not data.startswith(b"%PDF"):
+        raise ValueError("download is not a PDF")
+    PDF.parent.mkdir(exist_ok=True)
+    tmp = PDF.with_suffix(".part")           # never leave a half-written PDF behind
+    tmp.write_bytes(data)
+    tmp.replace(PDF)
+
+
 def clean(t: str) -> str:
     t = re.sub(r"(?<=\w)\ufffd(?=\w)", "'", t)       # lost apostrophes: PL�s -> PL's
     t = t.replace("\ufffd", "-")                      # remaining lost dashes/quotes
@@ -90,6 +109,7 @@ def tokenize(s):
 
 
 def ingest():
+    ensure_pdf()
     from sentence_transformers import SentenceTransformer
     import faiss
     INDEX_DIR.mkdir(exist_ok=True)

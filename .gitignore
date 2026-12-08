@@ -3,3 +3,4 @@
 index/
 data/*.pdf
 __pycache__/
+.streamlit/secrets.toml

@@ -1,5 +1,9 @@
-pymupdf
-sentence-transformers
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.7.1
+transformers==4.44.2
+sentence-transformers==3.0.1
+numpy==1.26.4
 faiss-cpu
-rank-bm25
-numpy
+pymupdf==1.24.14
+rank-bm25==0.2.2
+streamlit==1.44.1
