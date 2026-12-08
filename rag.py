@@ -290,6 +290,9 @@ def rewrite_query(q):
         return None          # search with the original wording only
 
 
+FALLBACK_START = "(No answer model:"        # marks a reply that is raw passages, not a written answer
+
+
 def answer(q, retriever, min_score=-8.0):
     rewrite = "OVERVIEW" if is_overview(q) else rewrite_query(q)     # word list also works without a key
     if rewrite == "OVERVIEW":
@@ -322,7 +325,7 @@ def answer(q, retriever, min_score=-8.0):
         print(f"[LLM call failed: {reason}]", file=sys.stderr)
         note = f"LLM call failed ({reason})."
     # fallback: extractive answer = best passages, with citations
-    out = f"({note} Showing top retrieved passages.)\n\n"
+    out = f"{FALLBACK_START} {note} Showing top retrieved passages.)\n\n"
     out += "\n\n".join(f"[{i+1}] {h['text'][:700]}" for i, h in enumerate(hits[:3]))
     return out, hits
 

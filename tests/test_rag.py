@@ -119,6 +119,25 @@ class Answering(unittest.TestCase):
         self.assertNotIn("SECRET", text)
 
 
+class AnswerCache(unittest.TestCase):
+    def test_repeats_are_cached_but_failures_are_not(self):
+        from streamlit.testing.v1 import AppTest
+        calls = []
+
+        def fake(q, retriever):
+            calls.append(q)
+            failed = "fail" in q
+            return (rag.FALLBACK_START + " busy)" if failed else "ok"), [HIT]
+
+        script = str(rag.ROOT / "streamlit_app.py")
+        with mock.patch.object(rag, "answer", fake), mock.patch.object(rag, "Retriever", lambda: object()):
+            for q in ("Cache me?", "  cache ME ", "please fail", "please fail"):
+                at = AppTest.from_file(script, default_timeout=60).run()      # a new visitor each time
+                at.chat_input[0].set_value(q).run()
+                self.assertEqual(len(at.exception), 0)
+        self.assertEqual(calls, ["Cache me?", "please fail", "please fail"])
+
+
 class Server(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

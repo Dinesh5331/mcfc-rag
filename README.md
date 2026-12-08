@@ -30,6 +30,7 @@ flowchart TD
 - **Grounding:** the decision's opening pages go with every question so false premises can be corrected, the
   best passages from the main decision sit beside appendix detail so other proceedings are not mistaken for this
   one, and citation numbers that match no source are removed.
+- **Quota saving:** a repeated question is answered from cache for 24 hours (failures are not cached).
 - **Resilience:** falls back to a smaller model when rate limited, and to raw passages if no model is available.
 
 ## Run locally
@@ -68,7 +69,7 @@ python app.py                                     # plain HTML chat at http://12
 ## Tests
 
 ```bash
-python -m unittest discover tests    # 17 offline tests
+python -m unittest discover tests    # 18 offline tests
 python rag.py eval                   # retrieval quality; needs the index and an API key
 ```
 

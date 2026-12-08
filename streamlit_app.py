@@ -35,6 +35,28 @@ def load_retriever(version):
     return rag.Retriever()
 
 
+class NotCached(Exception):
+    """Carries a fallback reply out of the cached function, so a temporary failure is not remembered."""
+
+
+@st.cache_data(show_spinner=False, max_entries=500, ttl=24 * 3600)
+def cached_answer(key, version, _question):
+    # underscore arguments are not part of the cache key; models load only when a new answer is needed
+    reply = rag.answer(_question, load_retriever(version))
+    if reply[0].startswith(rag.FALLBACK_START):
+        raise NotCached(reply)
+    return reply
+
+
+def answer(question):
+    """Same question from any visitor is answered once, which saves the shared API quota."""
+    key = " ".join(question.lower().split()).rstrip(" ?.!")
+    try:
+        return cached_answer(key, RAG_VERSION, question)
+    except NotCached as e:
+        return e.args[0]
+
+
 def show(message):
     with st.chat_message(message["role"]):
         st.markdown(message["text"].replace("$", "\\$"))
@@ -68,9 +90,8 @@ if question:
         st.stop()
     history.append({"role": "user", "text": question})
     show(history[-1])
-    retriever = load_retriever(RAG_VERSION)
     with st.spinner("Searching the decision..."):
-        text, hits = rag.answer(question, retriever)
+        text, hits = answer(question)
     history.append({"role": "assistant", "text": text, "sources": hits})
     show(history[-1])
 
