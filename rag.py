@@ -1,4 +1,4 @@
-"""Production-style RAG over the Premier League v Manchester City Commission decision.
+"""RAG over the Premier League v Manchester City Commission decision.
 
 Pipeline:  PDF -> clean -> structure-aware chunks (page/section/para metadata)
         -> dense (MiniLM + FAISS) + sparse (BM25) -> RRF fusion
@@ -8,6 +8,7 @@ Usage:
   python rag.py ingest
   python rag.py ask "What were the charges against Manchester City?"
   python rag.py eval
+  python rag.py prebuild
 """
 import hashlib, json, os, re, shutil, sys
 from pathlib import Path
