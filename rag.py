@@ -1,0 +1,248 @@
+"""Production-style RAG over the Premier League v Manchester City Commission decision.
+
+Pipeline:  PDF -> clean -> structure-aware chunks (page/section/para metadata)
+        -> dense (MiniLM + FAISS) + sparse (BM25) -> RRF fusion
+        -> cross-encoder rerank -> cited answer (Groq/Gemini if key set, else extractive)
+
+Usage:
+  python rag.py ingest
+  python rag.py ask "What were the charges against Manchester City?"
+  python rag.py eval
+"""
+import json, os, re, sys
+from pathlib import Path
+import numpy as np
+
+ROOT = Path(__file__).parent
+
+
+def load_env(path=ROOT / ".env"):
+    """Minimal .env loader. Real environment variables win. Values are never logged."""
+    if not path.exists():
+        return
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        key, sep, value = line.strip().removeprefix("export ").partition("=")
+        if sep and not key.startswith("#"):
+            os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
+
+
+load_env()
+PDF = ROOT / "data" / "decision.pdf"
+INDEX_DIR = ROOT / "index"
+EMB_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+CHUNK_CHARS, OVERLAP = 1100, 200
+TOP_DENSE, TOP_SPARSE, TOP_FUSED, TOP_FINAL = 30, 30, 20, 6
+RRF_K = 60
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
+
+
+# ---------- ingestion ----------
+def clean(t: str) -> str:
+    t = re.sub(r"(?<=\w)\ufffd(?=\w)", "'", t)       # lost apostrophes: PL�s -> PL's
+    t = t.replace("\ufffd", "-")                      # remaining lost dashes/quotes
+    t = re.sub(r"[ \t]+\n", "\n", t)
+    t = re.sub(r"\n{3,}", "\n\n", t)
+    return t.strip()
+
+
+HEADING = re.compile(r"^(\(?[A-Z]\)|[ivxlc]+\)|Appendix\s+\d+|APPENDIX\s+\d+|Charge\s+\d\([A-D]\))[\s:\-].{0,120}$")
+
+
+def load_pages():
+    import fitz
+    doc = fitz.open(PDF)
+    for i, page in enumerate(doc, 1):
+        txt = clean(page.get_text())
+        txt = re.sub(r"^\s*\d+\s*\n", "", txt, count=1)   # drop printed page-number line
+        if len(txt) > 40:
+            yield i, txt
+
+
+def chunk_pages():
+    """Split on paragraph boundaries, track the running heading, merge to ~CHUNK_CHARS."""
+    chunks, section = [], "Front matter"
+    for page, text in load_pages():
+        buf, first_para = "", None
+        paras = [p.strip() for p in re.split(r"\n\s*\n|\n(?=\d{1,4}\)\s)", text) if p.strip()]
+        for p in paras:
+            first_line = p.split("\n")[0].strip()
+            if HEADING.match(first_line):
+                section = first_line
+            m = re.match(r"(\d{1,4})\)", p)
+            if m and first_para is None:
+                first_para = m.group(1)
+            if len(buf) + len(p) > CHUNK_CHARS and buf:
+                chunks.append(dict(page=page, section=section, para=first_para, text=buf.strip()))
+                buf = buf[-OVERLAP:] if OVERLAP else ""
+                first_para = m.group(1) if m else None
+            buf += p + "\n"
+        if buf.strip():
+            chunks.append(dict(page=page, section=section, para=first_para, text=buf.strip()))
+    for i, c in enumerate(chunks):
+        c["id"] = i
+    return chunks
+
+
+def tokenize(s):
+    return re.findall(r"[a-z0-9]+", s.lower())
+
+
+def ingest():
+    from sentence_transformers import SentenceTransformer
+    import faiss
+    INDEX_DIR.mkdir(exist_ok=True)
+    chunks = chunk_pages()
+    print(f"{len(chunks)} chunks from {PDF.name}")
+    model = SentenceTransformer(EMB_MODEL)
+    # prefix chunk with section so headings help retrieval
+    emb = model.encode([f"{c['section']}. {c['text']}" for c in chunks], batch_size=64,
+                       normalize_embeddings=True, show_progress_bar=True).astype("float32")
+    index = faiss.IndexFlatIP(emb.shape[1])
+    index.add(emb)
+    faiss.write_index(index, str(INDEX_DIR / "dense.faiss"))
+    (INDEX_DIR / "chunks.json").write_text(json.dumps(chunks), encoding="utf-8")
+    print("index saved to", INDEX_DIR)
+
+
+# ---------- retrieval ----------
+class Retriever:
+    def __init__(self):
+        import faiss
+        from rank_bm25 import BM25Okapi
+        from sentence_transformers import SentenceTransformer, CrossEncoder
+        self.chunks = json.loads((INDEX_DIR / "chunks.json").read_text(encoding="utf-8"))
+        self.index = faiss.read_index(str(INDEX_DIR / "dense.faiss"))
+        self.bm25 = BM25Okapi([tokenize(c["text"]) for c in self.chunks])
+        self.emb = SentenceTransformer(EMB_MODEL)
+        self.rerank = CrossEncoder(RERANK_MODEL)
+
+    def candidates(self, q):
+        qv = self.emb.encode([q], normalize_embeddings=True).astype("float32")
+        _, d_ids = self.index.search(qv, TOP_DENSE)
+        s = self.bm25.get_scores(tokenize(q))
+        s_ids = np.argsort(-s)[:TOP_SPARSE]
+        fused = {}
+        for ranking in (d_ids[0], s_ids):                      # reciprocal rank fusion
+            for r, i in enumerate(ranking):
+                fused[int(i)] = fused.get(int(i), 0) + 1 / (RRF_K + r + 1)
+        return sorted(fused, key=fused.get, reverse=True)[:TOP_FUSED]
+
+    def search(self, q, k=TOP_FINAL, rewrite=None):
+        queries = [q] + ([rewrite] if rewrite else [])
+        cand = list(dict.fromkeys(i for x in queries for i in self.candidates(x)))
+        # a chunk's score is its best match against either wording
+        scores = np.max([self.rerank.predict([(x, self.chunks[i]["text"]) for i in cand])
+                         for x in queries], axis=0)
+        order = np.argsort(-scores)[:k]
+        return [dict(self.chunks[cand[o]], score=float(scores[o])) for o in order]
+
+
+# ---------- generation ----------
+def _post(url, body, headers):
+    import urllib.request
+    req = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json", "User-Agent": "mcfc-rag/1.0", **headers})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.loads(r.read())
+
+
+def llm(prompt, system=None):
+    """Groq (OpenAI-compatible) or Gemini, picked by whichever env key is set. Returns None if neither."""
+    system = system or SYSTEM
+    if os.getenv("GROQ_API_KEY"):
+        r = _post("https://api.groq.com/openai/v1/chat/completions",
+                  {"model": GROQ_MODEL, "temperature": 0.1, "max_completion_tokens": 2000,
+                   **({"reasoning_effort": "low"} if "gpt-oss" in GROQ_MODEL else {}),
+                   "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]},
+                  {"Authorization": "Bearer " + os.environ["GROQ_API_KEY"]})
+        return r["choices"][0]["message"]["content"]
+    if os.getenv("GEMINI_API_KEY"):
+        r = _post(f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+                  {"systemInstruction": {"parts": [{"text": system}]},
+                   "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                   "generationConfig": {"temperature": 0.1, "maxOutputTokens": 700}},
+                  {"x-goog-api-key": os.environ["GEMINI_API_KEY"]})
+        return r["candidates"][0]["content"]["parts"][0]["text"]
+    return None
+
+
+
+def cite(c):
+    p = f", para {c['para']}" if c.get("para") else ""
+    return f"p.{c['page']}{p}"
+
+
+SYSTEM = ("You answer questions about the Premier League v Manchester City Independent Commission "
+          "decision using ONLY the numbered sources. Cite every claim with the source number in square brackets, like [1] or [2][3]. "
+          "The decision also recites arguments and evidence that the Commission rejected: never state those "
+          "as fact; report what the Commission found, and label any party's claim as a claim, saying if it was rejected. If the sources do not "
+          "contain the answer, say so. Do not use outside knowledge, and do not describe people or "
+          "organisations in ways the sources do not state. Write concise plain text without markdown.")
+
+
+REWRITE = ("Rewrite the user's question as one search query in the wording a formal UK disciplinary "
+           "decision would use (for example 'guilty' becomes 'found the Charges proven'). "
+           "Do not answer it. Reply with the query only.")
+
+
+def rewrite_query(q):
+    try:
+        return (llm(q, REWRITE) or "").strip() or None
+    except Exception:
+        return None          # search with the original wording only
+
+
+def answer(q, retriever, min_score=-8.0):
+    hits = retriever.search(q, rewrite=rewrite_query(q))
+    if not hits or hits[0]["score"] < min_score:
+        return "I couldn't find this in the document.", hits
+    ctx = "\n\n".join(f"[{i+1}] ({cite(h)}; {h['section']})\n{h['text']}" for i, h in enumerate(hits))
+    prompt = f"Sources:\n{ctx}\n\nQuestion: {q}"
+    try:
+        text = llm(prompt)
+        if text:
+            return re.sub(r"【(\d+)[^】]*】", r"[\1]", text), hits
+        note = "No LLM key found - set GROQ_API_KEY in .env."
+    except Exception as e:
+        # log only the type/status: some exception messages can echo request headers
+        reason = f"HTTP {e.code}" if hasattr(e, "code") else type(e).__name__
+        print(f"[LLM call failed: {reason}]", file=sys.stderr)
+        note = f"LLM call failed ({reason})."
+    # fallback: extractive answer = best passages, with citations
+    out = f"({note} Showing top retrieved passages.)\n\n"
+    out += "\n\n".join(f"[{i+1}] {h['text'][:700]}" for i, h in enumerate(hits[:3]))
+    return out, hits
+
+
+# ---------- evaluation ----------
+def evaluate():
+    qs = json.loads((ROOT / "eval.json").read_text(encoding="utf-8"))
+    r = Retriever()
+    hit = mrr = 0
+    for item in qs:
+        res = r.search(item["q"], rewrite=rewrite_query(item["q"]))
+        rank = next((i for i, h in enumerate(res)
+                     if h["page"] in item.get("pages", [h["page"]])
+                     and all(k.lower() in " ".join(h["text"].split()).lower() for k in item["must_contain"])), None)
+        hit += rank is not None
+        mrr += 1 / (rank + 1) if rank is not None else 0
+        print(("OK  " if rank is not None else "MISS"), item["q"], "" if rank is None else f"(rank {rank+1}, {cite(res[rank])})")
+    n = len(qs)
+    print(f"\nhit@{TOP_FINAL}: {hit}/{n}   MRR: {mrr/n:.2f}")
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "ingest":
+        ingest()
+    elif cmd == "ask":
+        r = Retriever()
+        a, hits = answer(" ".join(sys.argv[2:]), r)
+        print(a, "\n\nSources:")
+        for i, h in enumerate(hits):
+            print(f" [{i+1}] {cite(h)} | {h['section'][:70]} | score {h['score']:.2f}")
+    elif cmd == "eval":
+        evaluate()
+    else:
+        print(__doc__)

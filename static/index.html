@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ask the MCFC Decision</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --fg:#1b1f24; --muted:#667085; --line:#e4e7ec; --accent:#1f6feb; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0f1115; --card:#181b21; --fg:#e6e8eb; --muted:#98a2b3; --line:#2a2f38; --accent:#58a6ff; } }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.55 system-ui, sans-serif; background:var(--bg); color:var(--fg); display:flex; flex-direction:column; height:100dvh; }
+  header, form { width:100%; max-width:760px; margin:0 auto; padding:14px 16px; }
+  h1 { font-size:18px; margin:0; }
+  header p { margin:2px 0 0; color:var(--muted); font-size:13px; }
+  main { flex:1; overflow-y:auto; }
+  #log { max-width:760px; margin:0 auto; padding:0 16px; }
+  .msg { padding:12px 14px; border-radius:12px; margin:10px 0; white-space:pre-wrap; overflow-wrap:anywhere; }
+  .user { background:var(--accent); color:#fff; margin-left:15%; }
+  .bot { background:var(--card); border:1px solid var(--line); }
+  details { margin-top:8px; font-size:13px; white-space:normal; border-top:1px solid var(--line); padding-top:6px; }
+  summary { cursor:pointer; color:var(--muted); }
+  a { color:var(--accent); }
+  blockquote { margin:4px 0 12px; padding-left:10px; border-left:3px solid var(--line); color:var(--muted); white-space:pre-wrap; }
+  .chips button { background:var(--card); color:var(--fg); border:1px solid var(--line); border-radius:20px; padding:6px 12px; margin:4px 4px 0 0; cursor:pointer; font:inherit; font-size:13px; }
+  form { display:flex; gap:8px; }
+  input { flex:1; min-width:0; padding:11px 14px; border-radius:10px; border:1px solid var(--line); background:var(--card); color:var(--fg); font:inherit; }
+  #send { padding:0 18px; border:0; border-radius:10px; background:var(--accent); color:#fff; font:inherit; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:default; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Ask the MCFC Decision</h1>
+  <p>Answers from the Independent Commission decision (Premier League v Manchester City). Check citations against the source.</p>
+</header>
+<main><div id="log">
+  <div class="chips">
+    <button type="button">What charges did the Club face?</button>
+    <button type="button">What was the Mancini Arrangement?</button>
+    <button type="button">What standard of proof was applied?</button>
+  </div>
+</div></main>
+<form id="form">
+  <input id="q" placeholder="Ask a question about the decision" maxlength="500" autocomplete="off" required>
+  <button id="send">Send</button>
+</form>
+<script>
+const log = document.getElementById('log'), form = document.getElementById('form'),
+      input = document.getElementById('q'), send = document.getElementById('send');
+
+function el(tag, text, cls) {                 // textContent only: model output is never parsed as HTML
+  const e = document.createElement(tag);
+  if (text) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+
+function showSources(box, sources) {
+  const d = el('details');
+  d.append(el('summary', `Sources (${sources.length})`));
+  for (const s of sources) {
+    const a = el('a', `[${s.n}] page ${s.page}${s.para ? ', para ' + s.para : ''}`);
+    a.href = `/decision.pdf#page=${s.page}`; a.target = '_blank';
+    const p = el('div'); p.append(a, ` — ${s.section}`);
+    d.append(p, el('blockquote', s.text));
+  }
+  box.append(d);
+}
+
+async function ask(question) {
+  if (send.disabled) return;
+  send.disabled = true; input.value = '';
+  const bot = el('div', 'Searching the decision…', 'msg bot');
+  log.append(el('div', question, 'msg user'), bot);
+  bot.scrollIntoView({ block: 'end' });
+  try {
+    const r = await fetch('/api/ask', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                        body: JSON.stringify({ question }) });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error);
+    bot.textContent = data.answer;
+    showSources(bot, data.sources);
+  } catch (e) {
+    bot.textContent = 'Error: ' + e.message;
+  }
+  send.disabled = false; input.focus();
+  bot.scrollIntoView({ block: 'start' });
+}
+
+form.addEventListener('submit', e => { e.preventDefault(); const q = input.value.trim(); if (q) ask(q); });
+document.querySelectorAll('.chips button').forEach(b => b.addEventListener('click', () => ask(b.textContent)));
+</script>
+</body>
+</html>

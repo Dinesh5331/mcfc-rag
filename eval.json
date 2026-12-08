@@ -1,0 +1,12 @@
+[
+ {"q": "Was Manchester City found guilty of the charges?", "pages": [3], "must_contain": ["bar Charge 4(B)"]},
+ {"q": "How were the charges against the Club grouped?", "pages": [2], "must_contain": ["Charges 1, 2, 3 and 4"]},
+ {"q": "Which charges did the Commission find proven against the Club?", "pages": [3], "must_contain": ["bar Charge 4(B)"]},
+ {"q": "When did the Premier League commence the proceedings?", "pages": [2], "must_contain": ["February 2023"]},
+ {"q": "How many days did the substantive hearing last?", "pages": [5], "must_contain": ["42 days"]},
+ {"q": "How many witnesses did each side serve statements from?", "pages": [4], "must_contain": ["24"]},
+ {"q": "Which lawyers represented Manchester City at the hearing?", "pages": [1], "must_contain": ["Pannick"]},
+ {"q": "Did the Club admit or deny the charges?", "pages": [2, 3], "must_contain": ["denied each of the Charges"]},
+ {"q": "What burden and standard of proof did the Commission apply?", "must_contain": ["standard of proof"]},
+ {"q": "What was the Mancini Arrangement?", "must_contain": ["Mancini Arrangement"]}
+]

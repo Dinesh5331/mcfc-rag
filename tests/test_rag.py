@@ -1,0 +1,97 @@
+"""Fast offline tests (no models, no API calls):  python -m unittest discover tests"""
+import json, os, sys, tempfile, threading, unittest, urllib.error, urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import app, rag
+
+HIT = dict(page=3, para="7", section="s", text="found each of the Charges proven", score=2.0)
+
+
+class Stub:
+    def __init__(self, hits): self.hits = hits
+    def search(self, q, rewrite=None): return self.hits
+
+
+class TextAndConfig(unittest.TestCase):
+    def test_clean_repairs_apostrophes(self):
+        self.assertEqual(rag.clean("PL�s case � Charges"), "PL's case - Charges")
+
+    def test_chunks_keep_page_and_paragraph(self):
+        pages = [(7, "1) " + "alpha " * 150 + "\n2) " + "beta " * 150)]
+        with mock.patch.object(rag, "load_pages", lambda: iter(pages)):
+            chunks = rag.chunk_pages()
+        self.assertEqual([(c["page"], c["para"]) for c in chunks], [(7, "1"), (7, "2")])
+        self.assertIn("alpha", chunks[1]["text"])          # overlap carried over
+
+    def test_env_loader(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"KEEP": "real"}):
+            f = Path(d) / ".env"
+            f.write_text('# note\nexport DEMO_KEY="abc"\nKEEP=file\n', encoding="utf-8-sig")
+            rag.load_env(f)
+            self.assertEqual((os.environ["DEMO_KEY"], os.environ["KEEP"]), ("abc", "real"))
+
+
+class Answering(unittest.TestCase):
+    def setUp(self):
+        p = mock.patch.object(rag, "rewrite_query", return_value=None)
+        p.start(); self.addCleanup(p.stop)
+
+    def test_low_score_is_refused_without_calling_llm(self):
+        with mock.patch.object(rag, "llm") as llm:
+            text, _ = rag.answer("q", Stub([dict(HIT, score=-11.0)]))
+        self.assertIn("couldn't find", text)
+        llm.assert_not_called()
+
+    def test_citation_markers_are_normalised(self):
+        with mock.patch.object(rag, "llm", return_value="Proven【1†p.3】."):
+            self.assertEqual(rag.answer("q", Stub([HIT]))[0], "Proven[1].")
+
+    def test_llm_error_falls_back_without_leaking_details(self):
+        with mock.patch.object(rag, "llm", side_effect=ValueError("Bearer SECRET")):
+            text, _ = rag.answer("q", Stub([HIT]))
+        self.assertIn("LLM call failed (ValueError)", text)
+        self.assertNotIn("SECRET", text)
+
+
+class Server(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+        cls.url = f"http://127.0.0.1:{cls.srv.server_port}"
+        app.ALLOWED_HOSTS.add(f"127.0.0.1:{cls.srv.server_port}")
+        app.Handler.log_message = lambda *a: None
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown(); cls.srv.server_close()
+
+    def status(self, path, data=None, headers=None):
+        try:
+            req = urllib.request.Request(self.url + path, data, headers or {})
+            return urllib.request.urlopen(req, timeout=10).status
+        except urllib.error.HTTPError as e:
+            return e.code
+
+    def test_secrets_are_not_served(self):
+        for path in ("/.env", "/../.env", "/rag.py"):
+            self.assertEqual(self.status(path), 404, path)
+
+    def test_page_loads(self):
+        self.assertEqual(self.status("/"), 200)
+
+    def test_bad_requests_rejected(self):
+        js = {"Content-Type": "application/json"}
+        self.assertEqual(self.status("/api/ask", b'{"question": " "}', js), 400)
+        self.assertEqual(self.status("/api/ask", b"not json", js), 400)
+        self.assertEqual(self.status("/api/ask", b"question=x"), 404)
+
+    def test_foreign_host_rejected(self):
+        self.assertEqual(self.status("/", headers={"Host": "evil.example"}), 404)
+
+
+if __name__ == "__main__":
+    unittest.main()
