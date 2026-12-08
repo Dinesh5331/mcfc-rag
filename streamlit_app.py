@@ -52,7 +52,7 @@ if not history:
     for example in EXAMPLES:
         if st.button(example):
             picked = example
-question = st.chat_input("Ask a question about the decision", max_chars=500) or picked
+question = (st.chat_input("Ask a question about the decision", max_chars=500) or picked or "").strip()
 
 if question:
     if sum(m["role"] == "user" for m in history) >= MAX_QUESTIONS:

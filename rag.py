@@ -40,7 +40,11 @@ RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 CHUNK_CHARS, OVERLAP = 1100, 200
 TOP_DENSE, TOP_SPARSE, TOP_FUSED, TOP_FINAL = 30, 30, 20, 6
 RRF_K = 60
+# Per-document setting: the decision's opening pages (what the case is and how it came out). They go
+# into every prompt so the model can test a question's premise. Change this for another document.
+PINNED_PAGES = (2, 3)
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+GROQ_FALLBACK = "openai/gpt-oss-20b"
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
 
 
@@ -192,16 +196,17 @@ def is_overview(q):
     return bool(ASKS_OVERVIEW.search(q)) and not set(tokenize(q)) - GENERIC_WORDS
 
 
-def overview_chunks(chunks):
-    def first(test):
-        return next((c for c in chunks if c["page"] <= 45 and test(c, " ".join(c["text"].split()))), None)
+def pinned_chunks(chunks):
+    return [dict(c, score=0.0) for c in chunks if c["page"] in PINNED_PAGES]
 
-    picks = [first(lambda c, t: "Charges 1, 2, 3 and 4" in t),
-             first(lambda c, t: "bar Charge 4(B)" in t)]
+
+def overview_chunks(chunks):
+    picks = pinned_chunks(chunks)
     for head in ("i) Charge 1", "ii) Charge 2", "iii) Charge 3", "iv) The Disguised Funding", "ix) Charge 4"):
-        picks.append(first(lambda c, t, head=head: c["section"].startswith(head)))
-    unique = {c["id"]: c for c in picks if c}
-    return [dict(c, score=0.0) for c in unique.values()]
+        c = next((c for c in chunks if c["page"] <= 45 and c["section"].startswith(head)), None)
+        if c:
+            picks.append(dict(c, score=0.0))
+    return list({c["id"]: c for c in picks}.values())
 
 
 # ---------- generation ----------
@@ -216,12 +221,17 @@ def llm(prompt, system=None):
     """Groq (OpenAI-compatible) or Gemini, picked by whichever env key is set. Returns None if neither."""
     system = system or SYSTEM
     if os.getenv("GROQ_API_KEY"):
-        r = _post("https://api.groq.com/openai/v1/chat/completions",
-                  {"model": GROQ_MODEL, "temperature": 0.1, "max_completion_tokens": 2000,
-                   **({"reasoning_effort": "low"} if "gpt-oss" in GROQ_MODEL else {}),
-                   "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]},
-                  {"Authorization": "Bearer " + os.environ["GROQ_API_KEY"]})
-        return r["choices"][0]["message"]["content"]
+        for model in dict.fromkeys([GROQ_MODEL, GROQ_FALLBACK]):
+            try:
+                r = _post("https://api.groq.com/openai/v1/chat/completions",
+                          {"model": model, "temperature": 0.1, "max_completion_tokens": 2000,
+                           **({"reasoning_effort": "low"} if "gpt-oss" in model else {}),
+                           "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]},
+                          {"Authorization": "Bearer " + os.environ["GROQ_API_KEY"]})
+                return r["choices"][0]["message"]["content"]
+            except Exception as e:             # rate limited: the smaller model has its own quota
+                if getattr(e, "code", None) != 429 or model == GROQ_FALLBACK:
+                    raise
     if os.getenv("GEMINI_API_KEY"):
         r = _post(f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
                   {"systemInstruction": {"parts": [{"text": system}]},
@@ -243,12 +253,17 @@ SYSTEM = ("You answer questions about the Premier League v Manchester City Indep
           "The decision also recites arguments and evidence that the Commission rejected: never state those "
           "as fact; report what the Commission found, and label any party's claim as a claim, saying if it was rejected. If the sources do not "
           "contain the answer, say so. Do not use outside knowledge, and do not describe people or "
-          "organisations in ways the sources do not state. Write concise plain text without markdown.")
+          "organisations in ways the sources do not state. Write concise plain text without markdown. "
+          "Questions may assume things that are false: check the premise against the sources first, and if "
+          "they contradict it, say so and correct it instead of explaining it. The document also reports "
+          "arguments by the parties and rulings by other bodies in other proceedings: attribute each finding, "
+          "fine or ban to whoever actually made it. Reply in the same language and script as the question.")
 
 
-REWRITE = ("Rewrite the user's question as one search query in the wording a formal UK disciplinary "
-           "decision would use (for example 'guilty' becomes 'found the Charges proven'). "
-           "Do not answer it. Reply with the query only.")
+REWRITE = ("You route questions about a formal UK disciplinary decision; the question may be in any language. "
+           "If it asks about the case as a whole (a summary, what it is about, what the accused did wrong overall), "
+           "reply with exactly OVERVIEW. Otherwise reply with one English search query in the wording such a "
+           "decision would use (for example 'guilty' becomes 'found the Charges proven'). Never answer the question.")
 
 
 def rewrite_query(q):
@@ -259,18 +274,23 @@ def rewrite_query(q):
 
 
 def answer(q, retriever, min_score=-8.0):
-    if is_overview(q):
+    rewrite = "OVERVIEW" if is_overview(q) else rewrite_query(q)     # word list also works without a key
+    if rewrite == "OVERVIEW":
         hits = overview_chunks(retriever.chunks)
     else:
-        hits = retriever.search(q, rewrite=rewrite_query(q))
+        hits = retriever.search(q, rewrite=rewrite)
     if not hits or hits[0]["score"] < min_score:
         return "I couldn't find this in the document.", hits
+    seen = {h.get("id") for h in hits}
+    hits = hits + [c for c in pinned_chunks(getattr(retriever, "chunks", [])) if c["id"] not in seen]
     ctx = "\n\n".join(f"[{i+1}] ({cite(h)}; {h['section']})\n{h['text']}" for i, h in enumerate(hits))
     prompt = f"Sources:\n{ctx}\n\nQuestion: {q}"
     try:
         text = llm(prompt)
         if text:
-            return re.sub(r"【(\d+)[^】]*】", r"[\1]", text), hits
+            text = re.sub(r"【(\d+)[^】]*】", r"[\1]", text)
+            # drop citation numbers that point at no source
+            return re.sub(r"\[(\d+)\]", lambda m: m[0] if 0 < int(m[1]) <= len(hits) else "", text), hits
         note = "No LLM key found - set GROQ_API_KEY in .env, or in the app secrets on Streamlit Cloud."
     except Exception as e:
         # log only the type/status: some exception messages can echo request headers
@@ -289,7 +309,8 @@ def evaluate():
     r = Retriever()
     hit = mrr = 0
     for item in qs:
-        res = r.search(item["q"], rewrite=rewrite_query(item["q"]))
+        rw = rewrite_query(item["q"])
+        res = r.search(item["q"], rewrite=None if rw == "OVERVIEW" else rw)
         rank = next((i for i, h in enumerate(res)
                      if h["page"] in item.get("pages", [h["page"]])
                      and all(k.lower() in " ".join(h["text"].split()).lower() for k in item["must_contain"])), None)

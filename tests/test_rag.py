@@ -71,6 +71,34 @@ class Answering(unittest.TestCase):
         with mock.patch.object(rag, "llm", return_value="Proven【1†p.3】."):
             self.assertEqual(rag.answer("q", Stub([HIT]))[0], "Proven[1].")
 
+    def test_invented_citation_numbers_are_removed(self):
+        with mock.patch.object(rag, "llm", return_value="Proven [1][36]."):
+            self.assertEqual(rag.answer("q", Stub([HIT]))[0], "Proven [1].")
+
+    def test_pinned_pages_are_always_given_to_the_model(self):
+        stub = Stub([dict(HIT, id=9, page=500)])
+        stub.chunks = [dict(id=1, page=rag.PINNED_PAGES[0], para="1", section="s", text="opening summary")]
+        with mock.patch.object(rag, "llm", return_value="ok") as llm:
+            _, hits = rag.answer("q", stub)
+        self.assertEqual([h["page"] for h in hits], [500, rag.PINNED_PAGES[0]])
+        self.assertIn("opening summary", llm.call_args[0][0])
+
+    def test_rate_limit_switches_to_fallback_model(self):
+        busy = urllib.error.HTTPError("u", 429, "busy", {}, None)
+        ok = {"choices": [{"message": {"content": "hi"}}]}
+        with mock.patch.dict(os.environ, {"GROQ_API_KEY": "test"}), \
+                mock.patch.object(rag, "_post", side_effect=[busy, ok]) as post:
+            self.assertEqual(rag.llm("q"), "hi")
+        self.assertEqual(post.call_args[0][1]["model"], rag.GROQ_FALLBACK)
+
+    def test_model_can_route_to_overview(self):
+        stub = Stub([])
+        stub.chunks = [dict(id=1, page=rag.PINNED_PAGES[0], para="1", section="s", text="opening")]
+        with mock.patch.object(rag, "rewrite_query", return_value="OVERVIEW"), \
+                mock.patch.object(rag, "llm", return_value="ok"):
+            _, hits = rag.answer("kya hua?", stub)
+        self.assertEqual([h["id"] for h in hits], [1])
+
     def test_llm_error_falls_back_without_leaking_details(self):
         with mock.patch.object(rag, "llm", side_effect=ValueError("Bearer SECRET")):
             text, _ = rag.answer("q", Stub([HIT]))

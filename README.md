@@ -12,7 +12,7 @@ check them against the cited pages.
 | Stage | What happens |
 |---|---|
 | Ingest | PyMuPDF extracts the text, which is split at paragraph boundaries into chunks of about 1,100 characters with 200 overlap, tagged with page, section and paragraph |
-| Query rewrite | The LLM rephrases the question in the document's wording ("guilty" -> "found proven") |
+| Query rewrite | The LLM rephrases the question in the document's wording ("guilty" -> "found proven"), or routes whole-case questions to the decision's overview |
 | Retrieve | MiniLM embeddings in FAISS and BM25 keyword search, merged with reciprocal rank fusion |
 | Rerank | A cross-encoder picks the best 6 chunks |
 | Answer | Groq or Gemini answers from those chunks only and cites them |
@@ -55,7 +55,7 @@ GitHub may run it late, and disables scheduled workflows after 60 days without r
 
 ## Tests
 
-    python -m unittest discover tests     # 12 offline tests: chunking, download, fallbacks, server safety
+    python -m unittest discover tests     # 16 offline tests: chunking, download, fallbacks, server safety
     python rag.py eval                    # retrieval hit@6 and MRR (needs the index and a key)
 
 Last eval run: 9/10 hit@6, MRR 0.82, on a small hand-written set.
