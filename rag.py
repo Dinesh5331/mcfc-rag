@@ -9,7 +9,7 @@ Usage:
   python rag.py ask "What were the charges against Manchester City?"
   python rag.py eval
 """
-import json, os, re, sys
+import hashlib, json, os, re, shutil, sys
 from pathlib import Path
 import numpy as np
 
@@ -29,6 +29,8 @@ def load_env(path=ROOT / ".env"):
 load_env()
 PDF = ROOT / "data" / "decision.pdf"
 INDEX_DIR = ROOT / "index"
+# committed embeddings (vectors only, no document text) so a fresh deploy skips the slow step
+PREBUILT = ROOT / "prebuilt"
 # the Premier League's own published copy; used only when data/decision.pdf is missing
 PDF_URL = ("https://resources.premierleague.pulselive.com/premierleague/document/2026/12/06/"
            "9f3a0227-73b1-4456-8bba-c0b28e09bbfb/"
@@ -108,22 +110,39 @@ def tokenize(s):
     return re.findall(r"[a-z0-9]+", s.lower())
 
 
+def fingerprint(chunks):
+    return hashlib.sha256(json.dumps([[c["section"], c["text"]] for c in chunks]).encode()).hexdigest()
+
+
 def ingest():
     ensure_pdf()
-    from sentence_transformers import SentenceTransformer
     import faiss
     INDEX_DIR.mkdir(exist_ok=True)
     chunks = chunk_pages()
     print(f"{len(chunks)} chunks from {PDF.name}")
-    model = SentenceTransformer(EMB_MODEL)
-    # prefix chunk with section so headings help retrieval
-    emb = model.encode([f"{c['section']}. {c['text']}" for c in chunks], batch_size=64,
-                       normalize_embeddings=True, show_progress_bar=True).astype("float32")
-    index = faiss.IndexFlatIP(emb.shape[1])
-    index.add(emb)
-    faiss.write_index(index, str(INDEX_DIR / "dense.faiss"))
+    stamp = PREBUILT / "chunks.sha256"
+    if stamp.exists() and stamp.read_text().strip() == fingerprint(chunks):
+        shutil.copy(PREBUILT / "dense.faiss", INDEX_DIR / "dense.faiss")
+        print("using prebuilt embeddings")
+    else:                                     # PDF or chunking changed: embed again
+        from sentence_transformers import SentenceTransformer
+        model = SentenceTransformer(EMB_MODEL)
+        # prefix chunk with section so headings help retrieval
+        emb = model.encode([f"{c['section']}. {c['text']}" for c in chunks], batch_size=64,
+                           normalize_embeddings=True, show_progress_bar=True).astype("float32")
+        index = faiss.IndexFlatIP(emb.shape[1])
+        index.add(emb)
+        faiss.write_index(index, str(INDEX_DIR / "dense.faiss"))
     (INDEX_DIR / "chunks.json").write_text(json.dumps(chunks), encoding="utf-8")
     print("index saved to", INDEX_DIR)
+
+
+def prebuild():
+    """Refresh prebuilt/ from the current index. Run after changing chunking, then commit."""
+    PREBUILT.mkdir(exist_ok=True)
+    chunks = json.loads((INDEX_DIR / "chunks.json").read_text(encoding="utf-8"))
+    shutil.copy(INDEX_DIR / "dense.faiss", PREBUILT / "dense.faiss")
+    (PREBUILT / "chunks.sha256").write_text(fingerprint(chunks))
 
 
 # ---------- retrieval ----------
@@ -157,6 +176,32 @@ class Retriever:
                          for x in queries], axis=0)
         order = np.argsort(-scores)[:k]
         return [dict(self.chunks[cand[o]], score=float(scores[o])) for o in order]
+
+
+# ---------- whole-document questions ----------
+# Search returns passages that resemble the question, which is useless for "give me a summary".
+# Those questions get the decision's own overview passages instead.
+ASKS_OVERVIEW = re.compile(r"summar|overview|tl;?dr|gist|key (findings|points)|what.*(case|decision|document).*about", re.I)
+GENERIC_WORDS = set("give me an a the overall summary summarise summarize overview of this that case decision document "
+                    "pdf please can you what is are about key findings points main short brief quick tl dr tldr gist "
+                    "in report judgment judgement whole full entire it man city manchester mcfc s".split())
+
+
+def is_overview(q):
+    # "summarise the Mancini arrangement" names a topic, so it is searched normally
+    return bool(ASKS_OVERVIEW.search(q)) and not set(tokenize(q)) - GENERIC_WORDS
+
+
+def overview_chunks(chunks):
+    def first(test):
+        return next((c for c in chunks if c["page"] <= 45 and test(c, " ".join(c["text"].split()))), None)
+
+    picks = [first(lambda c, t: "Charges 1, 2, 3 and 4" in t),
+             first(lambda c, t: "bar Charge 4(B)" in t)]
+    for head in ("i) Charge 1", "ii) Charge 2", "iii) Charge 3", "iv) The Disguised Funding", "ix) Charge 4"):
+        picks.append(first(lambda c, t, head=head: c["section"].startswith(head)))
+    unique = {c["id"]: c for c in picks if c}
+    return [dict(c, score=0.0) for c in unique.values()]
 
 
 # ---------- generation ----------
@@ -214,7 +259,10 @@ def rewrite_query(q):
 
 
 def answer(q, retriever, min_score=-8.0):
-    hits = retriever.search(q, rewrite=rewrite_query(q))
+    if is_overview(q):
+        hits = overview_chunks(retriever.chunks)
+    else:
+        hits = retriever.search(q, rewrite=rewrite_query(q))
     if not hits or hits[0]["score"] < min_score:
         return "I couldn't find this in the document.", hits
     ctx = "\n\n".join(f"[{i+1}] ({cite(h)}; {h['section']})\n{h['text']}" for i, h in enumerate(hits))
@@ -223,7 +271,7 @@ def answer(q, retriever, min_score=-8.0):
         text = llm(prompt)
         if text:
             return re.sub(r"【(\d+)[^】]*】", r"[\1]", text), hits
-        note = "No LLM key found - set GROQ_API_KEY in .env."
+        note = "No LLM key found - set GROQ_API_KEY in .env, or in the app secrets on Streamlit Cloud."
     except Exception as e:
         # log only the type/status: some exception messages can echo request headers
         reason = f"HTTP {e.code}" if hasattr(e, "code") else type(e).__name__
@@ -256,6 +304,8 @@ if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "ingest":
         ingest()
+    elif cmd == "prebuild":
+        prebuild()
     elif cmd == "ask":
         r = Retriever()
         a, hits = answer(" ".join(sys.argv[2:]), r)

@@ -48,6 +48,14 @@ class Download(unittest.TestCase):
                 self.assertEqual(rag.PDF.read_bytes(), b"%PDF-1.7 demo")
 
 
+class Overview(unittest.TestCase):
+    def test_only_whole_document_questions_are_routed(self):
+        for q in ("give an overall summary", "Summarise the case", "What is this decision about?"):
+            self.assertTrue(rag.is_overview(q), q)
+        for q in ("Summarise the Mancini arrangement", "What was Mancini's overall salary?"):
+            self.assertFalse(rag.is_overview(q), q)
+
+
 class Answering(unittest.TestCase):
     def setUp(self):
         p = mock.patch.object(rag, "rewrite_query", return_value=None)

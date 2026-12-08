@@ -6,6 +6,6 @@ transformers>=4.44,<5
 sentence-transformers>=3.0.1,<6
 numpy>=1.26
 faiss-cpu
-pymupdf>=1.24,<2
+pymupdf==1.24.14      # same text extraction as the prebuilt embeddings
 rank-bm25>=0.2.2
 streamlit>=1.44

@@ -26,7 +26,8 @@ Put `GROQ_API_KEY=...` in a `.env` file (git-ignored). `GEMINI_API_KEY` also wor
 `GROQ_MODEL` / `GEMINI_MODEL` override the model. Without a key you get the top passages.
 
 The PDF is not stored in this repo. On first start the app downloads the Premier League's published copy
-(unless `data/decision.pdf` exists) and builds the index, which takes a few minutes on CPU.
+(unless `data/decision.pdf` exists) and builds the index. Precomputed embeddings in `prebuilt/` (vectors only,
+no text) skip the slow step. After changing the chunking, run `python rag.py ingest` then `python rag.py prebuild`.
 
 ## Deploy on Streamlit Community Cloud
 
@@ -36,7 +37,7 @@ The PDF is not stored in this repo. On first start the app downloads the Premier
 
        GROQ_API_KEY = "your-key"
 
-3. Deploy. The first visit is slow while the index is built.
+3. Deploy. The first question after a restart waits while the app fetches the PDF and loads the models.
 
 Anyone who can open the app uses your Groq quota. Each browser session is limited to 20 questions.
 
@@ -48,7 +49,7 @@ Anyone who can open the app uses your Groq quota. Each browser session is limite
 
 ## Tests
 
-    python -m unittest discover tests     # 11 offline tests: chunking, download, fallbacks, server safety
+    python -m unittest discover tests     # 12 offline tests: chunking, download, fallbacks, server safety
     python rag.py eval                    # retrieval hit@6 and MRR (needs the index and a key)
 
 Last eval run: 9/10 hit@6, MRR 0.82, on a small hand-written set.

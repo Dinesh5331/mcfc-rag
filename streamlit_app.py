@@ -5,7 +5,8 @@ import streamlit as st
 import rag
 
 MAX_QUESTIONS = 20          # per browser session, to protect the owner's API quota
-EXAMPLES = ["Was Manchester City found guilty of the charges?",
+EXAMPLES = ["Give an overall summary",
+            "Was Manchester City found guilty of the charges?",
             "What was the Mancini Arrangement?",
             "What standard of proof was applied?"]
 
@@ -19,7 +20,7 @@ except FileNotFoundError:
     pass
 
 
-@st.cache_resource(show_spinner="First start: fetching and indexing the decision (a few minutes)...")
+@st.cache_resource(show_spinner="Getting the search ready...")
 def load_retriever():
     if not (rag.INDEX_DIR / "chunks.json").exists():
         rag.ingest()
@@ -42,7 +43,6 @@ st.caption("Unofficial project over the Independent Commission decision (Premier
            "Press reports say the Club has appealed and sanctions are still to be decided. "
            f"AI answers can be wrong: check the cited pages in the [published PDF]({rag.PDF_URL}).")
 
-retriever = load_retriever()
 history = st.session_state.setdefault("history", [])
 for message in history:
     show(message)
@@ -60,7 +60,10 @@ if question:
         st.stop()
     history.append({"role": "user", "text": question})
     show(history[-1])
+    retriever = load_retriever()
     with st.spinner("Searching the decision..."):
         text, hits = rag.answer(question, retriever)
     history.append({"role": "assistant", "text": text, "sources": hits})
     show(history[-1])
+
+load_retriever()            # warm up last, so the page is visible while models load
