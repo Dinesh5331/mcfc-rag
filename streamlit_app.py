@@ -1,5 +1,8 @@
 """Streamlit chat UI.  Run: streamlit run streamlit_app.py"""
+import hashlib
 import os
+from pathlib import Path
+
 import streamlit as st
 
 import rag
@@ -20,8 +23,13 @@ except FileNotFoundError:
     pass
 
 
-@st.cache_resource(show_spinner="Getting the search ready...")
-def load_retriever():
+# Streamlit reloads changed code but keeps cached objects, so key the cache on rag.py itself: otherwise
+# an old Retriever is called by new code after a deploy. max_entries frees the old models.
+RAG_VERSION = hashlib.sha256(Path(rag.__file__).read_bytes()).hexdigest()
+
+
+@st.cache_resource(show_spinner="Getting the search ready...", max_entries=1)
+def load_retriever(version):
     if not (rag.INDEX_DIR / "chunks.json").exists():
         rag.ingest()
     return rag.Retriever()
@@ -60,10 +68,10 @@ if question:
         st.stop()
     history.append({"role": "user", "text": question})
     show(history[-1])
-    retriever = load_retriever()
+    retriever = load_retriever(RAG_VERSION)
     with st.spinner("Searching the decision..."):
         text, hits = rag.answer(question, retriever)
     history.append({"role": "assistant", "text": text, "sources": hits})
     show(history[-1])
 
-load_retriever()            # warm up last, so the page is visible while models load
+load_retriever(RAG_VERSION)  # warm up last, so the page is visible while models load
