@@ -271,7 +271,9 @@ SYSTEM = ("You answer questions about the Premier League v Manchester City Indep
           "these proceedings, say so. Read the question's words in the everyday sense of its subject (football), "
           "not as legal-drafting terms. A passage that merely shares a word with the question does not answer "
           "it. For what happens next to anyone (punishment, loss of anything), never answer yes or no unless a "
-          "passage explicitly decides it for these proceedings; otherwise say the sources do not decide it. Reply in the same language and script as the question.")
+          "passage explicitly decides it for these proceedings; otherwise say the sources do not decide it. When a source says one amount or value is above, below, more or less than another, keep exactly which "
+          "is which. A finding introduced as an alternative ('if we are wrong...') is a fallback: do not present "
+          "it as the main finding. Reply in the same language and script as the question.")
 
 
 REWRITE = ("You route questions about a formal UK disciplinary decision; the question may be in any language. "
