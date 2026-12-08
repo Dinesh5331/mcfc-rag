@@ -1,9 +1,11 @@
+# CPU-only torch (the default Linux build pulls in gigabytes of CUDA libraries)
 --extra-index-url https://download.pytorch.org/whl/cpu
-torch==2.7.1
-transformers==4.44.2
-sentence-transformers==3.0.1
-numpy==1.26.4
+# Minimum versions only: exact pins have no wheels on newer Pythons such as 3.14
+torch>=2.7
+transformers>=4.44,<5
+sentence-transformers>=3.0.1,<6
+numpy>=1.26
 faiss-cpu
-pymupdf==1.24.14
-rank-bm25==0.2.2
-streamlit==1.44.1
+pymupdf>=1.24,<2
+rank-bm25>=0.2.2
+streamlit>=1.44

@@ -32,7 +32,7 @@ The PDF is not stored in this repo. On first start the app downloads the Premier
 
 1. Sign in at https://share.streamlit.io with GitHub and create an app from this repo:
    branch `main`, main file `streamlit_app.py`.
-2. In **Advanced settings** choose Python 3.11 and add this secret:
+2. In **Advanced settings** add this secret (Python 3.12 or newer is fine):
 
        GROQ_API_KEY = "your-key"
 
