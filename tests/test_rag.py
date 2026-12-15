@@ -70,6 +70,34 @@ class TextAndConfig(unittest.TestCase):
         self.assertTrue(chunks[0]["section"].startswith("(A) Introduction"))
         self.assertTrue(chunks[1]["section"].startswith("(B) Later heading"))
 
+    def test_black_bars_become_redaction_markers(self):
+        import fitz
+        doc = fitz.open()
+        page = doc.new_page()
+        page.insert_text((72, 100), "Before")
+        page.draw_rect(fitz.Rect(130, 88, 330, 106), color=None, fill=(0, 0, 0))
+        page.insert_text((72, 140), "sitting as a Commission")
+        page.draw_rect(fitz.Rect(72, 200, 300, 230), color=None, fill=(0, 0, 0))     # bar over empty space
+        text = rag.page_text(page)
+        self.assertIn("Before [REDACTED]", " ".join(text.split()))
+        self.assertEqual(text.count("[REDACTED]"), 2)
+        clean_page = doc.new_page()
+        clean_page.insert_text((72, 100), "Nothing hidden here")
+        self.assertNotIn("REDACTED", rag.page_text(clean_page))
+
+    def test_appendix_title_is_kept_with_each_chunk(self):
+        chunks = self.chunks_from([(9, "APPENDIX 33\nNARRATIVE OF EVENTS\n\n1) Text of the first paragraph.")])
+        self.assertEqual((chunks[0]["appendix"], chunks[0]["appendix_title"]), (33, "NARRATIVE OF EVENTS"))
+        self.assertEqual(rag.where(chunks[0]), "Appendix 33 - NARRATIVE OF EVENTS")
+
+    def test_long_chunks_are_embedded_in_pieces_that_cover_all_the_text(self):
+        text = " ".join(f"This is sentence number {i} of a long paragraph." for i in range(60))
+        pieces = rag.windows(text)
+        self.assertGreater(len(pieces), 1)
+        self.assertTrue(all(len(p) <= rag.PIECE_CHARS for p in pieces))
+        self.assertEqual(" ".join(pieces).split(), text.split())
+        self.assertEqual(rag.windows("short."), ["short."])
+
     def test_env_loader(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"KEEP": "real"}):
             f = Path(d) / ".env"

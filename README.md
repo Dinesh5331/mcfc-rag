@@ -27,7 +27,10 @@ flowchart TD
 - **Chunking:** paragraphs are never split, and one that runs over a page break is rejoined. Chunks are about 1,100
   characters, overlapping by a sentence or two, and carry appendix, page, paragraph range and section heading, so
   answers cite things like "Appendix 19, p.585, paras 11-12" (1,847 chunks).
-- **Retrieval:** MiniLM embeddings and BM25, merged with reciprocal rank fusion, then reranked to the best 6.
+- **Redactions:** black bars over text become `[REDACTED]` in the indexed text, so a redacted name does not read as a
+  missing one.
+- **Retrieval:** MiniLM embeddings and BM25, merged with reciprocal rank fusion, then reranked to the best 6. Each
+  chunk is embedded in pieces (the model reads only 256 tokens) with its appendix title and section heading.
 - **Grounding:** the decision's opening pages go with every question so false premises can be corrected, the
   best passages from the main decision sit beside appendix detail so other proceedings are not mistaken for this
   one, and citation numbers that match no source are removed.
@@ -70,7 +73,7 @@ python app.py                                     # plain HTML chat at http://12
 ## Tests
 
 ```bash
-python -m unittest discover tests    # 23 offline tests
+python -m unittest discover tests    # 28 offline tests
 python rag.py eval                   # retrieval quality; needs the index and an API key
 ```
 

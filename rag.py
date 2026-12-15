@@ -39,6 +39,7 @@ PDF_URL = ("https://resources.premierleague.pulselive.com/premierleague/document
 EMB_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 CHUNK_CHARS, OVERLAP, MIN_CHUNK_CHARS = 1100, 200, 300
+PIECE_CHARS = 850        # the embedding model reads 256 tokens, so longer chunks are embedded in pieces
 TOP_DENSE, TOP_SPARSE, TOP_FUSED, TOP_FINAL = 30, 30, 20, 6
 RRF_K = 60
 # Per-document setting: the cover and opening pages (who is involved, what the case is, how it came out).
@@ -77,11 +78,57 @@ def clean(t: str) -> str:
 HEADING = re.compile(r"^(\(?[A-Z]\)|[ivxlc]+\)|Appendix\s+\d+|APPENDIX\s+\d+|Charge\s+\d\([A-D]\))[\s:\-].{0,120}$")
 
 
+def redaction_bars(page):
+    """Black rectangles drawn over text: the publisher's redactions."""
+    import fitz
+    bars = [fitz.Rect(d["rect"]) for d in page.get_drawings()
+            if d.get("fill") is not None and max(d["fill"]) < 0.08 and d["rect"].width > 12 and d["rect"].height > 6]
+    merged = True
+    while merged:                                   # join bars that touch, so one block is one marker
+        merged = False
+        for i, x in enumerate(bars):
+            for j in range(i + 1, len(bars)):
+                if (x + (-4, -4, 4, 4)).intersects(bars[j]):
+                    bars[i] = x | bars[j]
+                    del bars[j]
+                    merged = True
+                    break
+            if merged:
+                break
+    return bars
+
+
+def page_text(page):
+    """The page text, with "[REDACTED]" where a black bar covers something, so a redacted name does not
+    read as a missing one."""
+    bars = redaction_bars(page)
+    if not bars:
+        return page.get_text()
+    height = page.rect.height
+    items, loose = [], list(bars)
+    for block in page.get_text("dict")["blocks"]:
+        if block["type"] != 0:
+            continue
+        lines = []
+        for line in block["lines"]:
+            x0, y0, x1, y1 = line["bbox"]
+            here = [b for b in loose if b.y0 < y1 - 2 and b.y1 > y0 + 2]
+            for b in here:
+                loose.remove(b)
+            pieces = [(sp["bbox"][0], sp["text"]) for sp in line["spans"]] + [(b.x0, " [REDACTED] ") for b in here]
+            lines.append("".join(t for _, t in sorted(pieces, key=lambda p: p[0])))
+        items.append((block["bbox"][1], "\n".join(lines) + "\n"))
+    for b in loose:                                  # a bar over a blank area: its own paragraph, in reading order
+        body = [i for i, (y, _) in enumerate(items) if y <= b.y0 + 2 and y < height * 0.9]
+        items.insert((body[-1] + 1) if body else 0, (b.y0, "\n [REDACTED]\n\n"))
+    return "".join(t for _, t in items)
+
+
 def load_pages():
     import fitz
     doc = fitz.open(PDF)
     for i, page in enumerate(doc, 1):
-        txt = clean(page.get_text())
+        txt = clean(page_text(page))
         txt = re.sub(r"^\s*\d+\s*\n", "", txt, count=1)   # drop printed page-number line
         if len(txt) > 40:
             yield i, txt
@@ -98,11 +145,13 @@ def paragraph_units():
     """One unit per paragraph, across the whole document, with where it sits: page(s), appendix,
     paragraph number in force, section heading in force. A paragraph that runs onto the next page is
     joined to its first half instead of being cut at the page break."""
-    units, appendix, para, section = [], None, None, "Front matter"
+    units, appendix, appendix_title, para, section = [], None, None, None, "Front matter"
     for page, text in load_pages():
         title = APPENDIX_TITLE.search(text[:600])
         if title:
             appendix, para = int(title.group(1)), None
+            rest = text[title.end():title.end() + 160].split("\n\n")[0]
+            appendix_title = " ".join(rest.split()).strip(" -:.")[:90] or None
         for i, p in enumerate(x.strip() for x in re.split(r"\n\s*\n|\n(?=\d{1,4}\)\s)", text)):
             if not p:
                 continue
@@ -117,7 +166,8 @@ def paragraph_units():
             # paragraph numbers only go up; a "2)" inside a list under paragraph 15 is not paragraph 2
             if number and (para is None or int(para) < int(number.group(1)) <= int(para) + 30):
                 para = number.group(1)
-            units.append(dict(text=p, page=page, page_end=page, appendix=appendix, para=para, section=section))
+            units.append(dict(text=p, page=page, page_end=page, appendix=appendix, appendix_title=appendix_title,
+                              para=para, section=section))
     return units
 
 
@@ -141,6 +191,7 @@ def chunk_pages():
         first, last = buf[0], buf[-1]
         text = "\n".join(u["text"] for u in buf)
         chunks.append(dict(page=first["page"], page_end=last["page_end"], appendix=first["appendix"],
+                           appendix_title=first["appendix_title"],
                            section=first["section"], para=next((u["para"] for u in buf if u["para"]), None), para_to=last["para"],
                            text=(first.get("lead", "") + text).strip()))
 
@@ -164,8 +215,37 @@ def tokenize(s):
     return re.findall(r"[a-z0-9]+", s.lower())
 
 
+def where(c):
+    """Which part of the decision a chunk belongs to."""
+    if c.get("appendix"):
+        return f"Appendix {c['appendix']}" + (f" - {c['appendix_title']}" if c.get("appendix_title") else "")
+    return "main decision" if c["page"] <= MAIN_BODY_LAST_PAGE else "appendix"
+
+
+def windows(text, limit=PIECE_CHARS):
+    """Cut text at sentence boundaries into pieces the embedding model can read whole."""
+    parts, current = [], ""
+    for sentence in SENTENCE_START.split(text):
+        while len(sentence) > limit:                 # one very long sentence: cut at a word
+            cut = sentence.rfind(" ", 0, limit)
+            if current:
+                parts.append(current)
+                current = ""
+            parts.append(sentence[:cut if cut > 0 else limit])
+            sentence = sentence[cut if cut > 0 else limit:].lstrip()
+        if current and len(current) + len(sentence) + 1 > limit:
+            parts.append(current)
+            current = sentence
+        else:
+            current = (current + " " + sentence).strip()
+    if current:
+        parts.append(current)
+    return parts or [text]
+
+
 def fingerprint(chunks):
-    return hashlib.sha256(json.dumps([[c["section"], c["text"]] for c in chunks]).encode()).hexdigest()
+    rows = [PIECE_CHARS] + [[c.get("appendix_title"), c["section"], c["text"]] for c in chunks]
+    return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
 
 
 def ingest():
@@ -175,18 +255,24 @@ def ingest():
     chunks = chunk_pages()
     print(f"{len(chunks)} chunks from {PDF.name}")
     stamp = PREBUILT / "chunks.sha256"
-    if stamp.exists() and stamp.read_text().strip() == fingerprint(chunks):
-        shutil.copy(PREBUILT / "dense.faiss", INDEX_DIR / "dense.faiss")
+    if stamp.exists() and stamp.read_text().strip() == fingerprint(chunks) and (PREBUILT / "owners.json").exists():
+        for name in ("dense.faiss", "owners.json"):
+            shutil.copy(PREBUILT / name, INDEX_DIR / name)
         print("using prebuilt embeddings")
     else:                                     # PDF or chunking changed: embed again
         from sentence_transformers import SentenceTransformer
         model = SentenceTransformer(EMB_MODEL)
-        # prefix chunk with section so headings help retrieval
-        emb = model.encode([f"{c['section']}. {c['text']}" for c in chunks], batch_size=64,
-                           normalize_embeddings=True, show_progress_bar=True).astype("float32")
+        texts, owners = [], []
+        for c in chunks:                      # each piece carries where it sits, so headings help retrieval
+            for piece in windows(c["text"]):
+                texts.append(f"{where(c)}. {c['section']}. {piece}")
+                owners.append(c["id"])
+        emb = model.encode(texts, batch_size=64, normalize_embeddings=True, show_progress_bar=True).astype("float32")
         index = faiss.IndexFlatIP(emb.shape[1])
         index.add(emb)
         faiss.write_index(index, str(INDEX_DIR / "dense.faiss"))
+        (INDEX_DIR / "owners.json").write_text(json.dumps(owners))
+        print(f"{len(texts)} vectors for {len(chunks)} chunks")
     (INDEX_DIR / "chunks.json").write_text(json.dumps(chunks), encoding="utf-8")
     print("index saved to", INDEX_DIR)
 
@@ -195,7 +281,8 @@ def prebuild():
     """Refresh prebuilt/ from the current index. Run after changing chunking, then commit."""
     PREBUILT.mkdir(exist_ok=True)
     chunks = json.loads((INDEX_DIR / "chunks.json").read_text(encoding="utf-8"))
-    shutil.copy(INDEX_DIR / "dense.faiss", PREBUILT / "dense.faiss")
+    for name in ("dense.faiss", "owners.json"):
+        shutil.copy(INDEX_DIR / name, PREBUILT / name)
     (PREBUILT / "chunks.sha256").write_text(fingerprint(chunks))
 
 
@@ -207,6 +294,7 @@ class Retriever:
         from sentence_transformers import SentenceTransformer, CrossEncoder
         self.chunks = json.loads((INDEX_DIR / "chunks.json").read_text(encoding="utf-8"))
         self.index = faiss.read_index(str(INDEX_DIR / "dense.faiss"))
+        self.owners = json.loads((INDEX_DIR / "owners.json").read_text())      # vector -> chunk id
         self.bm25 = BM25Okapi([tokenize(c["text"]) for c in self.chunks])
         self.emb = SentenceTransformer(EMB_MODEL)
         self.rerank = CrossEncoder(RERANK_MODEL)
@@ -216,7 +304,8 @@ class Retriever:
             return [i for i in ids if max_page is None or self.chunks[i]["page"] <= max_page][:n]
 
         qv = self.emb.encode([q], normalize_embeddings=True).astype("float32")
-        _, d_ids = self.index.search(qv, TOP_DENSE if max_page is None else len(self.chunks))
+        _, found = self.index.search(qv, self.index.ntotal if max_page is not None else min(TOP_DENSE * 6, self.index.ntotal))
+        d_ids = [list(dict.fromkeys(self.owners[i] for i in found[0]))]      # a chunk may have several vectors
         s = self.bm25.get_scores(tokenize(q))
         fused = {}
         for ranking in (allowed(d_ids[0], TOP_DENSE), allowed(np.argsort(-s), TOP_SPARSE)):                      # reciprocal rank fusion
@@ -296,9 +385,9 @@ def llm(prompt, system=None, models=None, effort=None):
 
 
 
-def cite(c):
+def cite(c, with_appendix=True):
     """A reference a reader can look up: appendix, page(s) and paragraph(s)."""
-    where = f"Appendix {c['appendix']}, " if c.get("appendix") else ""
+    where = f"Appendix {c['appendix']}, " if c.get("appendix") and with_appendix else ""
     pages = f"p.{c['page']}" + (f"-{c['page_end']}" if c.get("page_end") not in (None, c["page"]) else "")
     para = ""
     if c.get("para"):
@@ -363,8 +452,7 @@ def answer(q, retriever, min_score=-8.0):
     hits = list(unique.values())
     def render(group):
         return "\n\n".join(
-            f"[{i+1}] ({'Appendix %s' % h['appendix'] if h.get('appendix') else 'main decision' if h['page'] <= MAIN_BODY_LAST_PAGE else 'appendix'}, {cite(h)}; "
-            f"{h['section']})\n{h['text']}" for i, h in group)
+            f"[{i+1}] ({where(h)}, {cite(h, False)}; {h['section']})\n{h['text']}" for i, h in group)
 
     numbered = list(enumerate(hits))
     background = [(i, h) for i, h in numbered if h.get("pinned")]
