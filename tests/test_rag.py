@@ -16,8 +16,8 @@ class Stub:
 
 
 class TextAndConfig(unittest.TestCase):
-    def test_clean_repairs_apostrophes(self):
-        self.assertEqual(rag.clean("PL�s case � Charges"), "PL's case - Charges")
+    def test_clean_tidies_whitespace_and_keeps_quotes(self):
+        self.assertEqual(rag.clean("It\u2019s \u201cfine\u201d  \n\n\n\nnext"), "It\u2019s \u201cfine\u201d\n\nnext")
 
     def test_chunks_keep_page_and_paragraph(self):
         pages = [(7, "1) " + "alpha " * 150 + "\n2) " + "beta " * 150)]
@@ -25,6 +25,50 @@ class TextAndConfig(unittest.TestCase):
             chunks = rag.chunk_pages()
         self.assertEqual([(c["page"], c["para"]) for c in chunks], [(7, "1"), (7, "2")])
         self.assertIn("alpha", chunks[1]["text"])          # overlap carried over
+
+    def chunks_from(self, pages):
+        with mock.patch.object(rag, "load_pages", lambda: iter(pages)):
+            return rag.chunk_pages()
+
+    def test_paragraph_split_by_a_page_break_is_rejoined(self):
+        chunks = self.chunks_from([(4, "7) The Club said the payment was for services that"), (5, "were never provided. Next sentence.")])
+        self.assertEqual(len(chunks), 1)
+        self.assertIn("services that were never provided", chunks[0]["text"])
+        self.assertEqual((chunks[0]["page"], chunks[0]["page_end"], chunks[0]["para"]), (4, 5, "7"))
+
+    def test_list_items_and_new_paragraphs_are_not_treated_as_continuations(self):
+        chunks = self.chunks_from([(4, "7) First paragraph ends here."), (5, "a) A list item\n\n8) Next paragraph.")])
+        self.assertEqual(chunks[0]["para_to"], "8")
+        self.assertNotIn("here. a)", chunks[0]["text"])
+
+    def test_chunks_continuing_a_paragraph_keep_its_number_and_appendix(self):
+        long = "Sentence one is here. " * 80
+        pages = [(9, "APPENDIX 16 MANCINI\n\n12) " + long), (10, "13) Short paragraph.")]
+        chunks = self.chunks_from(pages)
+        self.assertTrue(all(c["appendix"] == 16 for c in chunks))
+        self.assertEqual(chunks[-1]["para"], "13")
+        self.assertEqual(rag.cite(dict(chunks[0], page_end=chunks[0]["page"])), "Appendix 16, p.9, para 12")
+
+    def test_list_numbers_inside_a_paragraph_do_not_reset_the_paragraph_number(self):
+        chunks = self.chunks_from([(3, "15) The Club argued:\n\n1) first point\n\n2) second point\n\n16) Next paragraph.")])
+        self.assertEqual((chunks[0]["para"], chunks[0]["para_to"]), ("15", "16"))
+
+    def test_chunks_never_mix_two_appendices(self):
+        chunks = self.chunks_from([(9, "APPENDIX 1 FIRST\n\n1) One.\n\n2) Two."), (10, "APPENDIX 2 SECOND\n\n1) Again.")])
+        self.assertEqual([(c["appendix"], c["para"], c["para_to"]) for c in chunks], [(1, "1", "2"), (2, "1", "1")])
+
+    def test_overlap_starts_at_a_sentence(self):
+        text = "First sentence goes here. " * 12 + "Final sentence of the chunk."
+        tail = rag.overlap_text(text)
+        self.assertTrue(tail.startswith("First sentence") and tail.endswith("chunk."))
+        self.assertLessEqual(len(tail), rag.OVERLAP + 50)
+
+    def test_section_belongs_to_the_chunk_that_contains_it(self):
+        body = "x" * 900
+        pages = [(1, "(A) Introduction\n\n1) " + body + "\n\n(B) Later heading\n\n2) " + body)]
+        chunks = self.chunks_from(pages)
+        self.assertTrue(chunks[0]["section"].startswith("(A) Introduction"))
+        self.assertTrue(chunks[1]["section"].startswith("(B) Later heading"))
 
     def test_env_loader(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"KEEP": "real"}):

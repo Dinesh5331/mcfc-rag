@@ -24,8 +24,9 @@ flowchart TD
     L --> A[Answer with citations]
 ```
 
-- **Chunking:** split at paragraph boundaries, about 1,100 characters with 200 overlap, tagged with page, section
-  and paragraph (2,335 chunks).
+- **Chunking:** paragraphs are never split, and one that runs over a page break is rejoined. Chunks are about 1,100
+  characters, overlapping by a sentence or two, and carry appendix, page, paragraph range and section heading, so
+  answers cite things like "Appendix 19, p.585, paras 11-12" (1,847 chunks).
 - **Retrieval:** MiniLM embeddings and BM25, merged with reciprocal rank fusion, then reranked to the best 6.
 - **Grounding:** the decision's opening pages go with every question so false premises can be corrected, the
   best passages from the main decision sit beside appendix detail so other proceedings are not mistaken for this
@@ -69,7 +70,7 @@ python app.py                                     # plain HTML chat at http://12
 ## Tests
 
 ```bash
-python -m unittest discover tests    # 18 offline tests
+python -m unittest discover tests    # 23 offline tests
 python rag.py eval                   # retrieval quality; needs the index and an API key
 ```
 

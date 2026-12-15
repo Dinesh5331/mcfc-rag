@@ -47,7 +47,7 @@ class Handler(BaseHTTPRequestHandler):
             print("error:", type(e).__name__)
             return self.send(500, {"error": "Something went wrong - see the server terminal."})
         self.send(200, {"answer": text, "sources": [
-            {"n": i + 1, "page": h["page"], "para": h["para"], "section": h["section"], "text": h["text"]}
+            {"n": i + 1, "page": h["page"], "cite": rag.cite(h), "section": h["section"], "text": h["text"]}
             for i, h in enumerate(hits)]})
 
 

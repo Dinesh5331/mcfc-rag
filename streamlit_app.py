@@ -63,8 +63,7 @@ def show(message):
         if message.get("sources"):
             with st.expander(f"Sources ({len(message['sources'])})"):
                 for i, h in enumerate(message["sources"], 1):
-                    para = f", para {h['para']}" if h["para"] else ""
-                    st.markdown(f"**[{i}] page {h['page']}{para}**")
+                    st.markdown(f"**[{i}] {rag.cite(h)}**")
                     st.text(h["text"])
 
 

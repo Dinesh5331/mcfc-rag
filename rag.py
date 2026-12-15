@@ -38,7 +38,7 @@ PDF_URL = ("https://resources.premierleague.pulselive.com/premierleague/document
            "Full-decision-of-independent-Commission-regarding-MCFC-with-appendices-dated-18.09.26-Redacted.pdf")
 EMB_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
-CHUNK_CHARS, OVERLAP = 1100, 200
+CHUNK_CHARS, OVERLAP, MIN_CHUNK_CHARS = 1100, 200, 300
 TOP_DENSE, TOP_SPARSE, TOP_FUSED, TOP_FINAL = 30, 30, 20, 6
 RRF_K = 60
 # Per-document setting: the cover and opening pages (who is involved, what the case is, how it came out).
@@ -69,8 +69,6 @@ def ensure_pdf(url=None):
 
 
 def clean(t: str) -> str:
-    t = re.sub(r"(?<=\w)\ufffd(?=\w)", "'", t)       # lost apostrophes: PL�s -> PL's
-    t = t.replace("\ufffd", "-")                      # remaining lost dashes/quotes
     t = re.sub(r"[ \t]+\n", "\n", t)
     t = re.sub(r"\n{3,}", "\n\n", t)
     return t.strip()
@@ -89,26 +87,74 @@ def load_pages():
             yield i, txt
 
 
-def chunk_pages():
-    """Split on paragraph boundaries, track the running heading, merge to ~CHUNK_CHARS."""
-    chunks, section = [], "Front matter"
+APPENDIX_TITLE = re.compile(r"APPENDIX\s+(\d+)\b")      # title page of each appendix, upper case
+PARA_START = re.compile(r"(\d{1,4})\)\s")
+LIST_MARK = re.compile(r"[a-z]{1,4}\)\s")                # "a) ..." and "ii) ..." are not continuations
+SENTENCE_END = re.compile(r"[.!?:;\u201d\u2019)\]]\s*$")
+SENTENCE_START = re.compile(r"(?<=[.!?\u201d\u2019])\s+(?=[A-Z0-9(\u2018\u201c])")
+
+
+def paragraph_units():
+    """One unit per paragraph, across the whole document, with where it sits: page(s), appendix,
+    paragraph number in force, section heading in force. A paragraph that runs onto the next page is
+    joined to its first half instead of being cut at the page break."""
+    units, appendix, para, section = [], None, None, "Front matter"
     for page, text in load_pages():
-        buf, first_para = "", None
-        paras = [p.strip() for p in re.split(r"\n\s*\n|\n(?=\d{1,4}\)\s)", text) if p.strip()]
-        for p in paras:
-            first_line = p.split("\n")[0].strip()
-            if HEADING.match(first_line):
-                section = first_line
-            m = re.match(r"(\d{1,4})\)", p)
-            if m and first_para is None:
-                first_para = m.group(1)
-            if len(buf) + len(p) > CHUNK_CHARS and buf:
-                chunks.append(dict(page=page, section=section, para=first_para, text=buf.strip()))
-                buf = buf[-OVERLAP:] if OVERLAP else ""
-                first_para = m.group(1) if m else None
-            buf += p + "\n"
-        if buf.strip():
-            chunks.append(dict(page=page, section=section, para=first_para, text=buf.strip()))
+        title = APPENDIX_TITLE.search(text[:600])
+        if title:
+            appendix, para = int(title.group(1)), None
+        for i, p in enumerate(x.strip() for x in re.split(r"\n\s*\n|\n(?=\d{1,4}\)\s)", text)):
+            if not p:
+                continue
+            if (i == 0 and units and p[:1].islower() and not LIST_MARK.match(p)
+                    and not SENTENCE_END.search(units[-1]["text"])):
+                units[-1]["text"] += " " + p                    # continuation from the previous page
+                units[-1]["page_end"] = page
+                continue
+            if HEADING.match(p.split("\n")[0].strip()):
+                section = p.split("\n")[0].strip()
+            number = PARA_START.match(p)
+            # paragraph numbers only go up; a "2)" inside a list under paragraph 15 is not paragraph 2
+            if number and (para is None or int(para) < int(number.group(1)) <= int(para) + 30):
+                para = number.group(1)
+            units.append(dict(text=p, page=page, page_end=page, appendix=appendix, para=para, section=section))
+    return units
+
+
+def overlap_text(text):
+    """The last sentence or two of a chunk, so the next one starts at a sentence boundary."""
+    tail = text[-(OVERLAP + 150):]
+    for m in SENTENCE_START.finditer(tail):
+        rest = tail[m.end():]
+        if len(rest) <= OVERLAP + 50:
+            return rest
+    cut = tail[-OVERLAP:]
+    return cut[cut.find(" ") + 1:] if " " in cut else cut         # no sentence boundary: start at a word
+
+
+def chunk_pages():
+    """Merge paragraphs up to ~CHUNK_CHARS. A paragraph is never split; each chunk carries the page(s),
+    appendix, paragraph range and section heading of the text it actually contains."""
+    chunks, buf, size = [], [], 0
+
+    def flush():
+        first, last = buf[0], buf[-1]
+        text = "\n".join(u["text"] for u in buf)
+        chunks.append(dict(page=first["page"], page_end=last["page_end"], appendix=first["appendix"],
+                           section=first["section"], para=next((u["para"] for u in buf if u["para"]), None), para_to=last["para"],
+                           text=(first.get("lead", "") + text).strip()))
+
+    for u in paragraph_units():
+        new_appendix = bool(buf) and u["appendix"] != buf[-1]["appendix"]     # never mix two appendices
+        if buf and (new_appendix or (size >= MIN_CHUNK_CHARS and size + len(u["text"]) > CHUNK_CHARS)):
+            lead = overlap_text("\n".join(x["text"] for x in buf)) if OVERLAP and not new_appendix else ""
+            flush()
+            buf, size = [], 0
+            u = dict(u, lead=lead + "\n" if lead else "")
+        buf.append(u)
+        size += len(u["text"])
+    if buf:
+        flush()
     for i, c in enumerate(chunks):
         c["id"] = i
     return chunks
@@ -203,7 +249,7 @@ def is_overview(q):
 
 
 def pinned_chunks(chunks):
-    return [dict(c, score=0.0) for c in chunks if c["page"] in PINNED_PAGES]
+    return [dict(c, score=0.0, pinned=True) for c in chunks if c["page"] in PINNED_PAGES]
 
 
 def overview_chunks(chunks):
@@ -223,12 +269,12 @@ def _post(url, body, headers):
         return json.loads(r.read())
 
 
-def llm(prompt, system=None):
-    effort = "low" if system else "medium"      # routing is easy; answering needs care over attribution
+def llm(prompt, system=None, models=None, effort=None):
+    effort = effort or ("low" if system else "medium")      # routing is easy; answering needs care over attribution
     """Groq (OpenAI-compatible) or Gemini, picked by whichever env key is set. Returns None if neither."""
     system = system or SYSTEM
     if os.getenv("GROQ_API_KEY"):
-        for model in dict.fromkeys([GROQ_MODEL, GROQ_FALLBACK]):
+        for model in dict.fromkeys(models or [GROQ_MODEL, GROQ_FALLBACK]):
             try:
                 r = _post("https://api.groq.com/openai/v1/chat/completions",
                           {"model": model, "temperature": 0.1, "max_completion_tokens": 3000,
@@ -251,8 +297,13 @@ def llm(prompt, system=None):
 
 
 def cite(c):
-    p = f", para {c['para']}" if c.get("para") else ""
-    return f"p.{c['page']}{p}"
+    """A reference a reader can look up: appendix, page(s) and paragraph(s)."""
+    where = f"Appendix {c['appendix']}, " if c.get("appendix") else ""
+    pages = f"p.{c['page']}" + (f"-{c['page_end']}" if c.get("page_end") not in (None, c["page"]) else "")
+    para = ""
+    if c.get("para"):
+        para = f", para {c['para']}" if c.get("para_to") in (None, c["para"]) else f", paras {c['para']}-{c['para_to']}"
+    return where + pages + para
 
 
 SYSTEM = ("You answer questions about the Premier League v Manchester City Independent Commission "
@@ -310,16 +361,26 @@ def answer(q, retriever, min_score=-8.0):
     for h in hits + extra:
         unique.setdefault(h.get("id"), h)
     hits = list(unique.values())
-    ctx = "\n\n".join(
-        f"[{i+1}] ({'main decision' if h['page'] <= MAIN_BODY_LAST_PAGE else 'appendix'}, {cite(h)}; "
-        f"{h['section']})\n{h['text']}" for i, h in enumerate(hits))
-    prompt = f"Sources:\n{ctx}\n\nQuestion: {q}"
+    def render(group):
+        return "\n\n".join(
+            f"[{i+1}] ({'Appendix %s' % h['appendix'] if h.get('appendix') else 'main decision' if h['page'] <= MAIN_BODY_LAST_PAGE else 'appendix'}, {cite(h)}; "
+            f"{h['section']})\n{h['text']}" for i, h in group)
+
+    numbered = list(enumerate(hits))
+    background = [(i, h) for i, h in numbered if h.get("pinned")]
+    found = [(i, h) for i, h in numbered if not h.get("pinned")]
+    prompt = ("BACKGROUND: what these proceedings are, and how they ended.\n\n" + render(background)
+              + "\n\nPASSAGES FOUND FOR THE QUESTION. They may describe other proceedings, bodies or dates:\n\n"
+              + render(found) + f"\n\nQuestion: {q}\nCheck each passage against the BACKGROUND before using it.")
+    def tidy(t):
+        t = re.sub(r"【(\d+)[^】]*】|\[(\d+)†[^\]]*\]", lambda m: f"[{m[1] or m[2]}]", t)
+        # drop citation numbers that point at no source
+        return re.sub(r"\[(\d+)\]", lambda m: m[0] if 0 < int(m[1]) <= len(hits) else "", t)
+
     try:
         text = llm(prompt)
         if text:
-            text = re.sub(r"【(\d+)[^】]*】|\[(\d+)†[^\]]*\]", lambda m: f"[{m[1] or m[2]}]", text)
-            # drop citation numbers that point at no source
-            return re.sub(r"\[(\d+)\]", lambda m: m[0] if 0 < int(m[1]) <= len(hits) else "", text), hits
+            return tidy(text), hits
         note = "No LLM key found - set GROQ_API_KEY in .env, or in the app secrets on Streamlit Cloud."
     except Exception as e:
         # log only the type/status: some exception messages can echo request headers
@@ -341,7 +402,7 @@ def evaluate():
         rw = rewrite_query(item["q"])
         res = r.search(item["q"], rewrite=None if rw == "OVERVIEW" else rw)
         rank = next((i for i, h in enumerate(res)
-                     if h["page"] in item.get("pages", [h["page"]])
+                     if any(h["page"] <= p <= h.get("page_end", h["page"]) for p in item.get("pages", [h["page"]]))
                      and all(k.lower() in " ".join(h["text"].split()).lower() for k in item["must_contain"])), None)
         hit += rank is not None
         mrr += 1 / (rank + 1) if rank is not None else 0

@@ -59,7 +59,7 @@ function showSources(box, sources) {
   const d = el('details');
   d.append(el('summary', `Sources (${sources.length})`));
   for (const s of sources) {
-    const a = el('a', `[${s.n}] page ${s.page}${s.para ? ', para ' + s.para : ''}`);
+    const a = el('a', `[${s.n}] ${s.cite}`);
     a.href = `/decision.pdf#page=${s.page}`; a.target = '_blank';
     const p = el('div'); p.append(a, ` — ${s.section}`);
     d.append(p, el('blockquote', s.text));
