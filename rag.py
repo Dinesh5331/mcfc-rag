@@ -376,7 +376,7 @@ def llm(prompt, system=None, models=None, effort=None):
         for model in dict.fromkeys(models or [GROQ_MODEL, GROQ_FALLBACK]):
             try:
                 r = _post("https://api.groq.com/openai/v1/chat/completions",
-                          {"model": model, "temperature": 0.1, "max_completion_tokens": 3000,
+                          {"model": model, "temperature": 0, "seed": 7, "max_completion_tokens": 3000,    # repeatable answers
                            **({"reasoning_effort": effort} if "gpt-oss" in model else {}),
                            "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]},
                           {"Authorization": "Bearer " + os.environ["GROQ_API_KEY"]})
