@@ -423,7 +423,9 @@ SYSTEM = ("You answer questions about the Premier League v Manchester City Indep
           "it. For what happens next to anyone (punishment, loss of anything), never answer yes or no unless a "
           "passage explicitly decides it for these proceedings; otherwise say the sources do not decide it. When a source says one amount or value is above, below, more or less than another, keep exactly which "
           "is which. A finding introduced as an alternative ('if we are wrong...') is a fallback: do not present "
-          "it as the main finding. Reply in the same language and script as the question.")
+          "it as the main finding. Keep the parties to any agreement or event exactly as the source names them: never merge two different "
+          "parties, and never give a person or company a role, description or relationship the sources do not state. "
+          "Add no parenthetical glosses, labels or explanations of your own, and spell words normally. Reply in the same language and script as the question.")
 
 
 REWRITE = ("You route questions about a formal UK disciplinary decision; the question may be in any language. "
