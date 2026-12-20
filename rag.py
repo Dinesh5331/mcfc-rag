@@ -248,6 +248,15 @@ def fingerprint(chunks):
     return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
 
 
+def index_is_current():
+    """False if the index folder is missing a file or was built by older code. Streamlit Cloud keeps this
+    folder between deploys, so without this check an old index would be loaded by newer code."""
+    if not all((INDEX_DIR / n).exists() for n in ("chunks.json", "dense.faiss", "owners.json", "stamp")):
+        return False
+    wanted = PREBUILT / "chunks.sha256"
+    return not wanted.exists() or (INDEX_DIR / "stamp").read_text().strip() == wanted.read_text().strip()
+
+
 def ingest():
     ensure_pdf()
     import faiss
@@ -274,6 +283,7 @@ def ingest():
         (INDEX_DIR / "owners.json").write_text(json.dumps(owners))
         print(f"{len(texts)} vectors for {len(chunks)} chunks")
     (INDEX_DIR / "chunks.json").write_text(json.dumps(chunks), encoding="utf-8")
+    (INDEX_DIR / "stamp").write_text(fingerprint(chunks))        # written last: marks the index as complete
     print("index saved to", INDEX_DIR)
 
 

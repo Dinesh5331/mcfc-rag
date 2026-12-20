@@ -98,6 +98,21 @@ class TextAndConfig(unittest.TestCase):
         self.assertEqual(" ".join(pieces).split(), text.split())
         self.assertEqual(rag.windows("short."), ["short."])
 
+    def test_stale_or_incomplete_index_is_detected(self):
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(rag, "INDEX_DIR", Path(d) / "index"), mock.patch.object(rag, "PREBUILT", Path(d) / "pre"):
+            rag.INDEX_DIR.mkdir(); rag.PREBUILT.mkdir()
+            self.assertFalse(rag.index_is_current())                       # nothing built yet
+            for name in ("chunks.json", "dense.faiss", "owners.json"):
+                (rag.INDEX_DIR / name).write_text("x")
+            self.assertFalse(rag.index_is_current())                       # an old index has no stamp
+            (rag.INDEX_DIR / "stamp").write_text("abc")
+            self.assertTrue(rag.index_is_current())                        # no prebuilt stamp to compare with
+            (rag.PREBUILT / "chunks.sha256").write_text("abc\n")
+            self.assertTrue(rag.index_is_current())
+            (rag.PREBUILT / "chunks.sha256").write_text("new-code")
+            self.assertFalse(rag.index_is_current())                       # built by different code
+
     def test_env_loader(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"KEEP": "real"}):
             f = Path(d) / ".env"
@@ -202,7 +217,8 @@ class AnswerCache(unittest.TestCase):
             return (rag.FALLBACK_START + " busy)" if failed else "ok"), [HIT]
 
         script = str(rag.ROOT / "streamlit_app.py")
-        with mock.patch.object(rag, "answer", fake), mock.patch.object(rag, "Retriever", lambda: object()):
+        with mock.patch.object(rag, "answer", fake), mock.patch.object(rag, "Retriever", lambda: object()), \
+                mock.patch.object(rag, "index_is_current", lambda: True):
             for q in ("Cache me?", "  cache ME ", "please fail", "please fail"):
                 at = AppTest.from_file(script, default_timeout=60).run()      # a new visitor each time
                 at.chat_input[0].set_value(q).run()

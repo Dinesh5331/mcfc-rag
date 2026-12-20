@@ -30,7 +30,7 @@ RAG_VERSION = hashlib.sha256(Path(rag.__file__).read_bytes()).hexdigest()
 
 @st.cache_resource(show_spinner="Getting the search ready...", max_entries=1)
 def load_retriever(version):
-    if not (rag.INDEX_DIR / "chunks.json").exists():
+    if not rag.index_is_current():
         rag.ingest()
     return rag.Retriever()
 
