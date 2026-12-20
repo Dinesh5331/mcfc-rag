@@ -425,7 +425,8 @@ SYSTEM = ("You answer questions about the Premier League v Manchester City Indep
           "is which. A finding introduced as an alternative ('if we are wrong...') is a fallback: do not present "
           "it as the main finding. Keep the parties to any agreement or event exactly as the source names them: never merge two different "
           "parties, and never give a person or company a role, description or relationship the sources do not state. "
-          "Add no parenthetical glosses, labels or explanations of your own, and spell words normally. Reply in the same language and script as the question.")
+          "Add no parenthetical glosses, labels or explanations of your own, and spell words normally. Do not spell out an abbreviation or acronym (such as a rule set's initials) unless a source "
+          "itself gives its full name; otherwise use it exactly as written. Reply in the same language and script as the question.")
 
 
 REWRITE = ("You route questions about a formal UK disciplinary decision; the question may be in any language. "
